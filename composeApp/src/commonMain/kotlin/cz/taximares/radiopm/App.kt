@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -361,7 +362,7 @@ private fun WatchRadioScreen() {
             val listState = rememberLazyListState()
             val favoriteStations = remember(presets) { presets.filterNotNull() }
             val combinedList = remember(favoriteStations, allStations) {
-                (favoriteStations + allStations).distinctBy { it.name }
+                (favoriteStations + allStations).distinctBy { it.id }
             }
             LaunchedEffect(scrollEvent.first) {
                 if (scrollEvent.first != 0L) listState.scrollBy(scrollEvent.second * 95f)
@@ -398,7 +399,7 @@ private fun WatchRadioScreen() {
                         val station = combinedList[idx]
                         val selected = playbackMode == PlaybackMode.RADIO &&
                             (station.id == currentStation.id || station.name == currentStation.name)
-                        val isFav = favoriteStations.any { it.name == station.name }
+                        val isFav = favoriteStations.any { it.id == station.id || it.name == station.name }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -471,6 +472,8 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
     val scope = rememberCoroutineScope()
     var showAudiobooksInDrawer by remember { mutableStateOf(false) }
     var radioSearchQuery by remember { mutableStateOf("") }
+    var selectedGenreFilter by remember { mutableStateOf(RadioGenre.ALL) }
+    var selectedCountryFilter by remember { mutableStateOf("ALL") }
     var bookSearchQuery by remember { mutableStateOf("") }
     var stationForPresetDialog by remember { mutableStateOf<RadioStation?>(null) }
     var stationForQualityDialog by remember { mutableStateOf<RadioStation?>(null) }
@@ -490,15 +493,18 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
         }
     }
 
-    val filteredStations = remember(allStations, radioSearchQuery) {
+    val filteredStations = remember(allStations, radioSearchQuery, selectedGenreFilter, selectedCountryFilter) {
         val trimmed = radioSearchQuery.trim()
-        if (trimmed.isEmpty()) {
-            allStations
-        } else {
-            val q = normalizeSearchText(trimmed)
-            allStations.filter { st -> normalizeSearchText(st.name).contains(q) }
+        val normQ = if (trimmed.isNotEmpty()) normalizeSearchText(trimmed) else ""
+        allStations.filter { st ->
+            val countryOk = selectedCountryFilter == "ALL" || st.countryCode.equals(selectedCountryFilter, ignoreCase = true)
+            val genreOk = stationMatchesGenre(st, selectedGenreFilter)
+            val queryOk = normQ.isEmpty() || normalizeSearchText(st.name).contains(normQ)
+            countryOk && genreOk && queryOk
         }
     }
+
+    val genreEntries = remember { RadioGenre.entries }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -506,7 +512,7 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
             ModalDrawerSheet(
                 drawerContainerColor = palette.drawerBg,
                 drawerContentColor = palette.primaryText,
-                modifier = Modifier.width(340.dp)
+                modifier = Modifier.width(346.dp)
             ) {
                 Column(
                     modifier = Modifier
@@ -521,7 +527,7 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (showAudiobooksInDrawer) "Knihovna audioknih" else "Katalog českých rádií",
+                                text = if (showAudiobooksInDrawer) "Knihovna audioknih" else "Katalog CZ a SK rádií",
                                 color = palette.goldAccent,
                                 fontSize = 17.sp,
                                 fontWeight = FontWeight.Bold,
@@ -532,9 +538,11 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                                 text = if (showAudiobooksInDrawer) {
                                     "$booksCount knih (${audiobooks.size} dílů)"
                                 } else if (isUpdatingStations) {
-                                    "Aktualizuji seznam..."
-                                } else {
+                                    "Aktualizuji CZ + SK seznam..."
+                                } else if (selectedGenreFilter == RadioGenre.ALL && selectedCountryFilter == "ALL" && radioSearchQuery.isBlank()) {
                                     "${allStations.size} stanic v databázi"
+                                } else {
+                                    "Zobrazeno ${filteredStations.size} z ${allStations.size} stanic"
                                 },
                                 color = palette.secondaryText,
                                 fontSize = 12.sp,
@@ -600,22 +608,105 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                             modifier = Modifier.weight(1f)
                         )
                     } else {
-                        OutlinedTextField(
-                            value = radioSearchQuery,
-                            onValueChange = { radioSearchQuery = it },
-                            placeholder = { Text("Hledat stanici (např. Rádio B, Impuls...)", fontSize = 13.sp) },
-                            singleLine = true,
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = palette.primaryText,
-                                unfocusedTextColor = palette.primaryText,
-                                focusedBorderColor = palette.goldAccent,
-                                unfocusedBorderColor = palette.cardBorder,
-                                focusedPlaceholderColor = palette.secondaryText,
-                                unfocusedPlaceholderColor = palette.secondaryText
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = radioSearchQuery,
+                                onValueChange = { radioSearchQuery = it },
+                                placeholder = { Text("Hledat stanici...", fontSize = 13.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = palette.primaryText,
+                                    unfocusedTextColor = palette.primaryText,
+                                    focusedBorderColor = palette.goldAccent,
+                                    unfocusedBorderColor = palette.cardBorder,
+                                    focusedPlaceholderColor = palette.secondaryText,
+                                    unfocusedPlaceholderColor = palette.secondaryText
+                                )
                             )
-                        )
+
+                            Box(
+                                modifier = Modifier
+                                    .height(54.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (selectedCountryFilter == "ALL") palette.cardBg
+                                        else palette.cyanAccent.copy(alpha = 0.22f)
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (selectedCountryFilter == "ALL") palette.cardBorder else palette.cyanAccent,
+                                        RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable {
+                                        selectedCountryFilter = when (selectedCountryFilter) {
+                                            "ALL" -> "CZ"
+                                            "CZ" -> "SK"
+                                            else -> "ALL"
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = when (selectedCountryFilter) {
+                                        "CZ" -> "Jen CZ"
+                                        "SK" -> "Jen SK"
+                                        else -> "CZ + SK"
+                                    },
+                                    color = if (selectedCountryFilter == "ALL") palette.primaryText else palette.cyanAccent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            contentPadding = PaddingValues(horizontal = 2.dp)
+                        ) {
+                            items(genreEntries.size) { gIdx ->
+                                val genre = genreEntries[gIdx]
+                                val active = selectedGenreFilter == genre
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(
+                                            if (active) palette.goldAccent.copy(alpha = 0.26f)
+                                            else palette.cardBg
+                                        )
+                                        .border(
+                                            width = if (active) 1.5.dp else 1.dp,
+                                            color = if (active) palette.goldAccent else palette.cardBorder,
+                                            shape = RoundedCornerShape(18.dp)
+                                        )
+                                        .clickable { selectedGenreFilter = genre }
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = genre.chipLabel,
+                                        color = if (active) palette.goldAccent else palette.primaryText,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+
                         Spacer(modifier = Modifier.height(10.dp))
+
                         if (filteredStations.isEmpty()) {
                             Box(
                                 modifier = Modifier
@@ -624,12 +715,34 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                                     .padding(20.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = "Žádná stanice neodpovídá hledání „$radioSearchQuery“.",
-                                    color = palette.secondaryText,
-                                    fontSize = 14.sp,
-                                    textAlign = TextAlign.Center
-                                )
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = "Žádná stanice neodpovídá zvolenému filtru.",
+                                        color = palette.secondaryText,
+                                        fontSize = 14.sp,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(palette.cyanAccent.copy(alpha = 0.18f))
+                                            .border(1.dp, palette.cyanAccent, RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                selectedGenreFilter = RadioGenre.ALL
+                                                selectedCountryFilter = "ALL"
+                                                radioSearchQuery = ""
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                                    ) {
+                                        Text(
+                                            text = "Zrušit filtry",
+                                            color = palette.cyanAccent,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
                             }
                         } else {
                             LazyColumn(
@@ -637,10 +750,11 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 contentPadding = PaddingValues(bottom = 20.dp)
                             ) {
-                                items(filteredStations.size) { index ->
+                                items(filteredStations.size, key = { filteredStations[it].id }) { index ->
                                     val station = filteredStations[index]
                                     val isSelected = !isBookMode &&
-                                        (station.id == currentStation.id || station.name == currentStation.name)
+                                        (station.id == currentStation.id ||
+                                            (station.countryCode == currentStation.countryCode && station.name == currentStation.name))
                                     GlassCardBox(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -674,10 +788,11 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = "Kvalita: ${station.qualityLabel}",
+                                                    text = "${station.countryCode} • ${station.genre.title} • ${station.qualityLabel}",
                                                     color = palette.secondaryText,
                                                     fontSize = 11.sp,
-                                                    maxLines = 1
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                             if (station.variants.size > 1) {
@@ -868,6 +983,14 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                             if (isBookMode && !currentAudiobook?.groupTitle.isNullOrBlank()) {
                                 Text(
                                     text = currentAudiobook?.groupTitle.orEmpty(),
+                                    color = palette.secondaryText,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            } else if (!isBookMode) {
+                                Text(
+                                    text = "${currentStation.countryCode} • ${currentStation.genre.title}",
                                     color = palette.secondaryText,
                                     fontSize = 11.sp,
                                     maxLines = 1,

@@ -57,11 +57,13 @@ actual fun decodeByteArrayToImageBitmap(bytes: ByteArray): ImageBitmap? {
 private class IosParsedStreamItem(
     val streamUrl: String,
     val bitrate: Int,
-    val favicon: String
+    val favicon: String,
+    val tags: String
 )
 
 private class IosStationGroupBucket(
     val name: String,
+    val countryCode: String,
     val items: MutableList<IosParsedStreamItem> = mutableListOf()
 )
 
@@ -70,7 +72,7 @@ actual object RadioController {
     private const val KEY_LAST_STATION_ID = "last_station_id"
     private const val KEY_LAST_STATION_DATA = "last_station_data_v1"
     private const val KEY_PRESET_PREFIX = "saved_preset_v1_"
-    private const val KEY_CACHED_STATIONS_IOS = "cached_stations_ios_v1"
+    private const val KEY_CACHED_STATIONS_IOS = "cached_stations_ios_v2_czsk"
     private const val KEY_AUDIOBOOKS_IOS = "saved_audiobooks_ios_v1"
     private const val KEY_LAST_AUDIOBOOK_ID = "last_audiobook_id_v1"
     private const val KEY_LAST_MODE = "last_playback_mode_v1"
@@ -272,7 +274,10 @@ actual object RadioController {
             st.backupUrl.replace("\t", "").replace("\n", ""),
             st.faviconUrl.replace("\t", "").replace("\n", ""),
             st.qualityLabel.replace("\t", " ").replace("\n", " "),
-            variantsEncoded
+            variantsEncoded,
+            st.countryCode.replace("\t", "").replace("\n", ""),
+            st.genre.name,
+            st.tags.replace("\t", " ").replace("\n", " ")
         ).joinToString("\t")
     }
 
@@ -287,6 +292,10 @@ actual object RadioController {
         val faviconUrl = parts.getOrNull(4)?.trim().orEmpty()
         val qualityLabel = parts.getOrNull(5)?.trim()?.ifEmpty { "128 kbps" } ?: "128 kbps"
         val variantsRaw = parts.getOrNull(6)?.trim().orEmpty()
+        val countryCode = parts.getOrNull(7)?.trim()?.ifEmpty { "CZ" } ?: "CZ"
+        val genreRaw = parts.getOrNull(8)?.trim().orEmpty()
+        val tags = parts.getOrNull(9)?.trim().orEmpty()
+
         val parsedVariants = mutableListOf<StreamVariant>()
         if (variantsRaw.isNotEmpty()) {
             for (vToken in variantsRaw.split(";;")) {
@@ -299,7 +308,12 @@ actual object RadioController {
                 }
             }
         }
-        val fromAll = _allStations.value.find { it.id == id || it.name.equals(name, ignoreCase = true) }
+        val parsedGenre = RadioGenre.entries.firstOrNull { it.name == genreRaw && it != RadioGenre.ALL }
+            ?: classifyStationGenre(name, tags)
+
+        val fromAll = _allStations.value.find {
+            it.id == id || (it.countryCode == countryCode && it.name.equals(name, ignoreCase = true))
+        }
         return if (fromAll != null) {
             fromAll.copy(
                 streamUrl = streamUrl.ifBlank { fromAll.streamUrl },
@@ -316,7 +330,10 @@ actual object RadioController {
                 backupUrl = backupUrl,
                 faviconUrl = faviconUrl,
                 qualityLabel = qualityLabel,
-                variants = parsedVariants.ifEmpty { listOf(StreamVariant(qualityLabel, streamUrl)) }
+                variants = parsedVariants.ifEmpty { listOf(StreamVariant(qualityLabel, streamUrl)) },
+                countryCode = countryCode,
+                genre = parsedGenre,
+                tags = tags
             )
         }
     }
@@ -383,15 +400,14 @@ actual object RadioController {
         }
     }
 
-    private fun parseRadioBrowserData(data: NSData): List<RadioStation> {
+    private fun parseRadioBrowserData(data: NSData, fallbackCountry: String): List<RadioStation> {
         val jsonArray = try {
             NSJSONSerialization.JSONObjectWithData(data, options = 0u, error = null) as? List<*>
         } catch (_: Exception) {
             null
         } ?: return emptyList()
 
-        val buckets = mutableListOf<IosStationGroupBucket>()
-        val bucketIndexByName = mutableListOf<Pair<String, Int>>()
+        val buckets = LinkedHashMap<String, IosStationGroupBucket>()
         for (element in jsonArray) {
             val obj = element as? kotlin.collections.Map<*, *> ?: continue
             val name = (obj["name"] as? String)?.trim().orEmpty()
@@ -401,6 +417,8 @@ actual object RadioController {
             val codec = (obj["codec"] as? String)?.trim()?.uppercase().orEmpty()
             val bitrate = (obj["bitrate"] as? NSNumber)?.intValue?.let { if (it <= 0) 128 else it } ?: 128
             val favicon = (obj["favicon"] as? String)?.trim().orEmpty()
+            val tags = (obj["tags"] as? String)?.trim().orEmpty()
+            val country = (obj["countrycode"] as? String)?.trim()?.uppercase()?.ifEmpty { fallbackCountry } ?: fallbackCountry
 
             if (name.isEmpty() || streamUrl.isEmpty()) continue
             if (codec.contains("UNKNOWN") || streamUrl.endsWith(".asx", ignoreCase = true) || streamUrl.endsWith(".wma", ignoreCase = true)) continue
@@ -408,55 +426,77 @@ actual object RadioController {
                 .replace(Regex("\\s*\\(\\d+\\s*kbps\\)", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("\\s*-\\s*\\d+\\s*kbps$", RegexOption.IGNORE_CASE), "")
                 .trim()
-            val existingIdx = bucketIndexByName.firstOrNull { it.first.equals(cleanName, ignoreCase = true) }?.second
-            val bucket = if (existingIdx != null) {
-                buckets[existingIdx]
-            } else {
-                val newBucket = IosStationGroupBucket(cleanName)
-                bucketIndexByName.add(cleanName to buckets.size)
-                buckets.add(newBucket)
-                newBucket
-            }
-            bucket.items.add(IosParsedStreamItem(streamUrl, bitrate, favicon))
+            val bucketKey = "${country}_${cleanName.lowercase()}"
+            val bucket = buckets.getOrPut(bucketKey) { IosStationGroupBucket(cleanName, country) }
+            bucket.items.add(IosParsedStreamItem(streamUrl, bitrate, favicon, tags))
         }
 
         val result = mutableListOf<RadioStation>()
         var stationCounter = 0
-        for (bucket in buckets) {
+        for ((_, bucket) in buckets) {
             stationCounter++
             val sorted = bucket.items.distinctBy { it.streamUrl }.sortedByDescending { it.bitrate }
             val primary = sorted.first()
             val backup = sorted.getOrNull(1)?.streamUrl ?: ""
             val icon = sorted.firstOrNull { it.favicon.isNotEmpty() }?.favicon ?: ""
+            val combinedTags = sorted.map { it.tags }.filter { it.isNotBlank() }.distinct().joinToString(",")
             val variants = sorted.mapIndexed { idx, item ->
                 val br = item.bitrate
                 val label = if (sorted.count { it.bitrate == br } > 1) "${br} kbps (#${idx + 1})" else "${br} kbps"
                 StreamVariant(label = label, url = item.streamUrl, bitrate = br)
             }
             val slug = bucket.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
-            val id = if (slug.isNotEmpty()) "online_$slug" else "online_st_$stationCounter"
-            result.add(RadioStation(id, bucket.name, primary.streamUrl, backup, icon, "${primary.bitrate} kbps", variants))
+            val cSlug = bucket.countryCode.lowercase()
+            val id = if (slug.isNotEmpty()) "online_${cSlug}_$slug" else "online_${cSlug}_st_$stationCounter"
+            val genre = classifyStationGenre(bucket.name, combinedTags)
+            result.add(
+                RadioStation(
+                    id = id,
+                    name = bucket.name,
+                    streamUrl = primary.streamUrl,
+                    backupUrl = backup,
+                    faviconUrl = icon,
+                    qualityLabel = "${primary.bitrate} kbps",
+                    variants = variants,
+                    countryCode = bucket.countryCode,
+                    genre = genre,
+                    tags = combinedTags
+                )
+            )
         }
         return result
+    }
+
+    private fun stripSroPrefix(name: String): String {
+        return name
+            .replace(Regex("^SRo\\d+\\s+", RegexOption.IGNORE_CASE), "")
+            .removeSuffix(" SK")
+            .trim()
     }
 
     private fun mergeStationsWithDefaults(online: List<RadioStation>): List<RadioStation> {
         val result = mutableListOf<RadioStation>()
         val usedOnlineIndices = mutableSetOf<Int>()
         for (def in defaultCzechStations) {
-            val matchIdx = online.indexOfFirst {
-                it.name.equals(def.name, ignoreCase = true) ||
-                    (def.id == "radiob_roudnice" && it.name.equals("Radio B", ignoreCase = true))
+            val altDefName = stripSroPrefix(def.name)
+            val matchIdx = online.indexOfFirst { cand ->
+                cand.countryCode.equals(def.countryCode, ignoreCase = true) && (
+                    cand.name.equals(def.name, ignoreCase = true) ||
+                        cand.name.equals(altDefName, ignoreCase = true) ||
+                        (def.id == "radiob_roudnice" && cand.name.equals("Radio B", ignoreCase = true))
+                    )
             }
             if (matchIdx >= 0) {
                 usedOnlineIndices.add(matchIdx)
                 val on = online[matchIdx]
+                val mergedTags = listOf(def.tags, on.tags).filter { it.isNotBlank() }.joinToString(",")
                 result.add(
                     def.copy(
                         streamUrl = def.streamUrl,
                         backupUrl = on.streamUrl.ifBlank { def.backupUrl },
                         faviconUrl = def.faviconUrl.ifBlank { on.faviconUrl },
-                        variants = (on.variants + def.variants).distinctBy { it.url }
+                        variants = (def.variants + on.variants).distinctBy { it.url },
+                        tags = mergedTags
                     )
                 )
             } else {
@@ -465,6 +505,21 @@ actual object RadioController {
         }
         for (i in online.indices) if (i !in usedOnlineIndices) result.add(online[i])
         return result
+    }
+
+    private fun fetchCountryStationsIos(hosts: List<String>, countryCode: String, limit: Int): List<RadioStation> {
+        for (host in hosts) {
+            try {
+                val apiUrl = "https://$host/json/stations/bycountrycodeexact/$countryCode?hidebroken=true&order=clickcount&reverse=true&limit=$limit"
+                val data = NSURL.URLWithString(apiUrl)?.let { NSData.dataWithContentsOfURL(it) }
+                if (data != null && data.length.toInt() > 10) {
+                    val parsed = parseRadioBrowserData(data, countryCode)
+                    if (parsed.isNotEmpty()) return parsed
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return emptyList()
     }
 
     private fun decodeCzechRdsBytes(bytes: ByteArray): String {
@@ -482,7 +537,8 @@ actual object RadioController {
                 if ((b1 and 0xC0) == 0x80) {
                     val cp = ((b0 and 0x1F) shl 6) or (b1 and 0x3F)
                     sb.append(if (cp in 0x80..0xFF) WINDOWS_1250_TABLE[cp - 0x80] else cp.toChar())
-                    i += 2
+                    i++
+                    i++
                 } else {
                     sb.append(WINDOWS_1250_TABLE[b0 - 0x80])
                     i++
@@ -631,9 +687,8 @@ actual object RadioController {
         val idx = sameBookChapters.indexOfFirst { it.id == marked.id }
         val nextUnplayed = if (idx >= 0 && idx + 1 < sameBookChapters.size) {
             sameBookChapters.subList(idx + 1, sameBookChapters.size).firstOrNull { !it.isPlayed }
-        } else {
-            null
-        }
+        } else null
+
         if (nextUnplayed != null) {
             selectAndPlayAudiobook(nextUnplayed)
         } else {
@@ -730,7 +785,7 @@ actual object RadioController {
     actual fun selectStationVariant(station: RadioStation, variant: StreamVariant) {
         val updated = station.copy(streamUrl = variant.url, qualityLabel = variant.label)
         _allStations.value = _allStations.value.map {
-            if (it.id == station.id || it.name.equals(station.name, ignoreCase = true)) updated else it
+            if (it.id == station.id || (it.countryCode == station.countryCode && it.name.equals(station.name, ignoreCase = true))) updated else it
         }
         _presets.value = _presets.value.map {
             if (it != null && (it.id == station.id || it.name.equals(station.name, ignoreCase = true))) updated else it
@@ -947,18 +1002,9 @@ actual object RadioController {
         _isUpdatingStations.value = true
         dispatch_async(dispatch_get_global_queue(0, 0u)) {
             val hosts = listOf("de1.api.radio-browser.info", "at1.api.radio-browser.info", "nl1.api.radio-browser.info", "fi1.api.radio-browser.info")
-            var fetched: List<RadioStation> = emptyList()
-            for (host in hosts) {
-                try {
-                    val apiUrl = "https://$host/json/stations/bycountrycodeexact/CZ?hidebroken=true&order=clickcount&reverse=true&limit=1500"
-                    val data = NSURL.URLWithString(apiUrl)?.let { NSData.dataWithContentsOfURL(it) }
-                    if (data != null && data.length.toInt() > 10) {
-                        fetched = parseRadioBrowserData(data)
-                        if (fetched.isNotEmpty()) break
-                    }
-                } catch (_: Exception) {
-                }
-            }
+            val czStations = fetchCountryStationsIos(hosts, "CZ", 1500)
+            val skStations = fetchCountryStationsIos(hosts, "SK", 1000)
+            val fetched = czStations + skStations
             dispatch_async(dispatch_get_main_queue()) {
                 if (fetched.isNotEmpty()) {
                     val merged = mergeStationsWithDefaults(fetched)

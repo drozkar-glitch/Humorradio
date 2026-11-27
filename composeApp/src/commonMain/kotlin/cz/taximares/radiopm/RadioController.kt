@@ -8,6 +8,120 @@ enum class PlaybackMode {
     AUDIOBOOK
 }
 
+enum class RadioGenre(val title: String, val chipLabel: String) {
+    ALL("Všechny žánry", "Vše"),
+    SPOKEN("Mluvené slovo", "🎙️ Mluvené slovo"),
+    ROCK("Rock & Metal", "🎸 Rock"),
+    COUNTRY("Country & Folk", "🤠 Country & Folk"),
+    OLDIES("Oldies & Retro", "🕰️ Oldies & Retro"),
+    POP("Pop & Hity", "🎵 Pop & Hity"),
+    DANCE("Dance & Hip-Hop", "🎧 Dance & Hip-Hop"),
+    JAZZ_CLASSICAL("Jazz & Klasika", "🎷 Jazz & Klasika")
+}
+
+private fun stripGenreAccents(input: String): String {
+    val map = mapOf(
+        'á' to 'a', 'ä' to 'a', 'č' to 'c', 'ď' to 'd', 'é' to 'e', 'ě' to 'e',
+        'í' to 'i', 'ĺ' to 'l', 'ľ' to 'l', 'ň' to 'n', 'ó' to 'o', 'ô' to 'o',
+        'ř' to 'r', 'ŕ' to 'r', 'š' to 's', 'ť' to 't', 'ú' to 'u', 'ů' to 'u',
+        'ý' to 'y', 'ž' to 'z'
+    )
+    val sb = StringBuilder(input.length)
+    for (ch in input.lowercase()) {
+        sb.append(map[ch] ?: ch)
+    }
+    return sb.toString()
+}
+
+fun classifyStationGenre(name: String, rawTags: String = ""): RadioGenre {
+    val n = stripGenreAccents(name)
+    val t = stripGenreAccents(rawTags)
+    val combined = "$n | $t"
+
+    fun hasAny(vararg needles: String): Boolean = needles.any { combined.contains(it) }
+    fun nameHasAny(vararg needles: String): Boolean = needles.any { n.contains(it) }
+
+    if (nameHasAny(
+            "humor", "povidk", "pohadk", "rozpravk", "litera", "pyramid", "comedy",
+            "cro plus", "dvojka", "radiozurnal", "radio slovensko", "sro 1", "sro1",
+            "proglas", "lumen", "maria", "slobodny vysielac", "radio 7", "radio7",
+            "junior", "pigy", "mluven", "audioknih", "podcast", "zurn"
+        )
+    ) {
+        return RadioGenre.SPOKEN
+    }
+
+    if (nameHasAny("country", "folk", "samson", "dechovk", "dychovk", "lidovk", "tramp")) {
+        return RadioGenre.COUNTRY
+    }
+
+    if (nameHasAny("rock", "metal", "beat", "punk", "hey", "klubo", "hardcore")) {
+        return RadioGenre.ROCK
+    }
+
+    if (nameHasAny("jazz", "classic", "klasik", "d-dur", "ddur", "vltava", "devin", "opera", "blues")) {
+        return RadioGenre.JAZZ_CLASSICAL
+    }
+
+    if (nameHasAny("oldies", "retro", "cesky impuls", "blanik", "pohoda", "vlna", "melody", "signal", "slagr", "senzi", "jemne")) {
+        return RadioGenre.OLDIES
+    }
+
+    if (nameHasAny("dance", "spin", "helax", "seejay", "hip hop", "hip-hop", "house", "techno", "club", "chill", "color")) {
+        return RadioGenre.DANCE
+    }
+
+    if (hasAny(
+            "spoken", "comedy", "humour", "literature", "audiobook", "drama",
+            "fairy", "children", "kids", "stories", "speech", "public radio",
+            "talk", "news", "christian", "religion", "catholic", "podcast"
+        )
+    ) {
+        return RadioGenre.SPOKEN
+    }
+
+    if (hasAny("country", "folk", "bluegrass", "americana", "brass", "polka")) {
+        return RadioGenre.COUNTRY
+    }
+
+    if (hasAny("rock", "metal", "punk", "alternative", "indie", "grunge", "hardcore")) {
+        return RadioGenre.ROCK
+    }
+
+    if (hasAny("jazz", "classical", "symphony", "opera", "blues", "soul", "ambient", "instrumental")) {
+        return RadioGenre.JAZZ_CLASSICAL
+    }
+
+    if (hasAny("oldies", "retro", "80s", "90s", "70s", "60s", "nostalgia", "schlager", "evergreen")) {
+        return RadioGenre.OLDIES
+    }
+
+    if (hasAny("dance", "electronic", "house", "techno", "trance", "edm", "drum and bass", "dnb", "hip hop", "hip-hop", "hiphop", "rap", "rnb", "chillout", "lounge")) {
+        return RadioGenre.DANCE
+    }
+
+    return RadioGenre.POP
+}
+
+fun stationMatchesGenre(station: RadioStation, filter: RadioGenre): Boolean {
+    if (filter == RadioGenre.ALL) return true
+    if (station.genre == filter) return true
+    if (station.tags.isNotBlank()) {
+        val t = stripGenreAccents(station.tags)
+        return when (filter) {
+            RadioGenre.SPOKEN -> listOf("spoken", "talk", "literature", "drama", "comedy", "humor", "children", "news").any { t.contains(it) }
+            RadioGenre.ROCK -> listOf("rock", "metal", "punk", "beat").any { t.contains(it) }
+            RadioGenre.COUNTRY -> listOf("country", "folk", "bluegrass").any { t.contains(it) }
+            RadioGenre.OLDIES -> listOf("oldies", "retro", "80s", "90s", "70s").any { t.contains(it) }
+            RadioGenre.DANCE -> listOf("dance", "electronic", "house", "hip hop", "hip-hop", "rap").any { t.contains(it) }
+            RadioGenre.JAZZ_CLASSICAL -> listOf("jazz", "classic", "blues", "opera").any { t.contains(it) }
+            RadioGenre.POP -> listOf("pop", "hits", "top 40").any { t.contains(it) }
+            RadioGenre.ALL -> true
+        }
+    }
+    return false
+}
+
 data class AudiobookItem(
     val id: String,
     val title: String,
@@ -35,11 +149,7 @@ data class AudiobookGroup(
 
 fun AudiobookItem.effectiveBookKey(): String {
     val g = groupTitle.trim()
-    return if (g.isNotEmpty()) {
-        "book_${g.lowercase()}"
-    } else {
-        "single_$id"
-    }
+    return if (g.isNotEmpty()) "book_${g.lowercase()}" else "single_$id"
 }
 
 fun AudiobookItem.effectiveBookTitle(): String {
@@ -58,31 +168,22 @@ fun groupAudiobooksIntoBooks(
     if (items.isEmpty()) return emptyList()
     val buckets = LinkedHashMap<String, MutableList<AudiobookItem>>()
     for (item in items) {
-        val key = item.effectiveBookKey()
-        buckets.getOrPut(key) { mutableListOf() }.add(item)
+        buckets.getOrPut(item.effectiveBookKey()) { mutableListOf() }.add(item)
     }
     val groups = mutableListOf<AudiobookGroup>()
     for ((key, rawChapters) in buckets) {
         val chapters = if (rawChapters.size > 1) {
             rawChapters.sortedWith { a, b ->
                 val pCmp = naturalCompareStrings(a.zipEntryPath, b.zipEntryPath)
-                if (a.zipEntryPath.isNotEmpty() && b.zipEntryPath.isNotEmpty() && pCmp != 0) {
-                    pCmp
-                } else {
-                    naturalCompareStrings(a.title, b.title)
-                }
+                if (a.zipEntryPath.isNotEmpty() && b.zipEntryPath.isNotEmpty() && pCmp != 0) pCmp
+                else naturalCompareStrings(a.title, b.title)
             }
-        } else {
-            rawChapters
-        }
+        } else rawChapters
+
         val first = chapters.first()
         val playedCount = chapters.count { it.isPlayed }
         val allPlayed = playedCount == chapters.size
-        val activeMatch = if (currentAudiobookId != null) {
-            chapters.find { it.id == currentAudiobookId }
-        } else {
-            null
-        }
+        val activeMatch = currentAudiobookId?.let { cid -> chapters.find { it.id == cid } }
         val inProgressMatch = chapters.firstOrNull { !it.isPlayed && it.positionMs > 0L }
         val firstUnplayed = chapters.firstOrNull { !it.isPlayed }
         val resume = activeMatch ?: inProgressMatch ?: firstUnplayed ?: first
@@ -132,11 +233,7 @@ fun formatAudioDuration(ms: Long): String {
     val seconds = totalSec % 60L
     val mm = minutes.toString().padStart(2, '0')
     val ss = seconds.toString().padStart(2, '0')
-    return if (hours > 0L) {
-        "$hours:$mm:$ss"
-    } else {
-        "$mm:$ss"
-    }
+    return if (hours > 0L) "$hours:$mm:$ss" else "$mm:$ss"
 }
 
 fun naturalCompareStrings(a: String, b: String): Int {
@@ -152,15 +249,12 @@ fun naturalCompareStrings(a: String, b: String): Int {
             while (start1 < s1.length && s1[start1] == '0') start1++
             var end1 = start1
             while (end1 < s1.length && s1[end1].isDigit()) end1++
-
             var start2 = i2
             while (start2 < s2.length && s2[start2] == '0') start2++
             var end2 = start2
             while (end2 < s2.length && s2[end2].isDigit()) end2++
-
             val lenDiff = (end1 - start1) - (end2 - start2)
             if (lenDiff != 0) return lenDiff
-
             var k1 = start1
             var k2 = start2
             while (k1 < end1 && k2 < end2) {
@@ -194,7 +288,10 @@ data class RadioStation(
     val backupUrl: String = "",
     val faviconUrl: String = "",
     val qualityLabel: String = "128 kbps",
-    val variants: List<StreamVariant> = listOf(StreamVariant(qualityLabel, streamUrl))
+    val variants: List<StreamVariant> = listOf(StreamVariant(qualityLabel, streamUrl)),
+    val countryCode: String = "CZ",
+    val genre: RadioGenre = classifyStationGenre(name, ""),
+    val tags: String = ""
 )
 
 val defaultCzechStations: List<RadioStation> = listOf(
@@ -205,22 +302,101 @@ val defaultCzechStations: List<RadioStation> = listOf(
         backupUrl = "http://stream.radiojar.com/9nayamd31tzuv",
         faviconUrl = "https://www.radiob.cz/assets/favicon/apple-touch-icon.png",
         qualityLabel = "128 kbps",
-        variants = listOf(
-            StreamVariant("128 kbps", "https://stream.radiojar.com/9nayamd31tzuv", 128)
-        )
+        countryCode = "CZ",
+        genre = RadioGenre.POP
     ),
     RadioStation(
-        id = "radiozurnal",
-        name = "ČRo Radiožurnál",
-        streamUrl = "https://rozhlas.stream/radiozurnal_high.aac",
-        backupUrl = "https://rozhlas.stream/radiozurnal_mp3_128.mp3",
-        faviconUrl = "https://portal.rozhlas.cz/sites/default/files/favicon_radiozurnal.png",
+        id = "humor",
+        name = "Rádio Humor",
+        streamUrl = "https://ice4.abradio.cz/humor128.mp3",
+        backupUrl = "http://mp3stream4.abradio.cz/humor128.mp3",
+        faviconUrl = "https://www.abradio.cz/static/images/logo/humor.png",
         qualityLabel = "128 kbps",
         variants = listOf(
-            StreamVariant("64 kbps AAC", "https://rozhlas.stream/radiozurnal_low.aac", 64),
-            StreamVariant("128 kbps MP3", "https://rozhlas.stream/radiozurnal_mp3_128.mp3", 128),
-            StreamVariant("256 kbps MP3", "https://rozhlas.stream/radiozurnal_mp3_256.mp3", 256)
-        )
+            StreamVariant("64 kbps", "https://ice4.abradio.cz/humor64.mp3", 64),
+            StreamVariant("128 kbps", "https://ice4.abradio.cz/humor128.mp3", 128)
+        ),
+        countryCode = "CZ",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,comedy,humor"
+    ),
+    RadioStation(
+        id = "povidka",
+        name = "Rádio Povídka",
+        streamUrl = "https://ice3.abradio.cz/povidka128.mp3",
+        backupUrl = "http://mp3stream3.abradio.cz/povidka128.mp3",
+        faviconUrl = "https://www.abradio.cz/static/images/logo/povidka.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,literature,drama"
+    ),
+    RadioStation(
+        id = "pohadka",
+        name = "Rádio Pohádka",
+        streamUrl = "https://ice3.abradio.cz/pohadka128.mp3",
+        backupUrl = "http://mp3stream3.abradio.cz/pohadka128.mp3",
+        faviconUrl = "https://www.abradio.cz/static/images/logo/pohadka.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,children,fairy"
+    ),
+    RadioStation(
+        id = "sro_litera",
+        name = "SRo8 Rádio Litera",
+        streamUrl = "https://icecast.stv.livebox.sk/litera_128.mp3",
+        backupUrl = "http://live.slovakradio.sk:8000/Litera_128.mp3",
+        faviconUrl = "https://www.rtvs.sk/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        variants = listOf(
+            StreamVariant("128 kbps MP3", "https://icecast.stv.livebox.sk/litera_128.mp3", 128),
+            StreamVariant("256 kbps MP3", "http://live.slovakradio.sk:8000/Litera_256.mp3", 256)
+        ),
+        countryCode = "SK",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,literature,drama,audiobook"
+    ),
+    RadioStation(
+        id = "sro_pyramida",
+        name = "SRo7 Rádio Pyramída",
+        streamUrl = "https://icecast.stv.livebox.sk/pyramida_128.mp3",
+        backupUrl = "http://live.slovakradio.sk:8000/Pyramida_128.mp3",
+        faviconUrl = "https://www.rtvs.sk/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        variants = listOf(
+            StreamVariant("128 kbps MP3", "https://icecast.stv.livebox.sk/pyramida_128.mp3", 128),
+            StreamVariant("256 kbps MP3", "http://live.slovakradio.sk:8000/Pyramida_256.mp3", 256)
+        ),
+        countryCode = "SK",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,comedy,humor,drama,oldies"
+    ),
+    RadioStation(
+        id = "sro_junior",
+        name = "SRo9 Rádio Junior SK",
+        streamUrl = "https://icecast.stv.livebox.sk/junior_128.mp3",
+        backupUrl = "http://live.slovakradio.sk:8000/Junior_128.mp3",
+        faviconUrl = "https://www.rtvs.sk/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "SK",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,children,fairy"
+    ),
+    RadioStation(
+        id = "plus",
+        name = "ČRo Plus",
+        streamUrl = "https://rozhlas.stream/plus_mp3_128.mp3",
+        backupUrl = "https://rozhlas.stream/plus_high.aac",
+        faviconUrl = "https://portal.rozhlas.cz/sites/default/files/favicon_plus.png",
+        qualityLabel = "128 kbps",
+        variants = listOf(
+            StreamVariant("64 kbps AAC", "https://rozhlas.stream/plus_low.aac", 64),
+            StreamVariant("128 kbps MP3", "https://rozhlas.stream/plus_mp3_128.mp3", 128)
+        ),
+        countryCode = "CZ",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,talk,news"
     ),
     RadioStation(
         id = "dvojka",
@@ -233,19 +409,103 @@ val defaultCzechStations: List<RadioStation> = listOf(
             StreamVariant("64 kbps AAC", "https://rozhlas.stream/dvojka_low.aac", 64),
             StreamVariant("128 kbps MP3", "https://rozhlas.stream/dvojka_mp3_128.mp3", 128),
             StreamVariant("256 kbps MP3", "https://rozhlas.stream/dvojka_mp3_256.mp3", 256)
-        )
+        ),
+        countryCode = "CZ",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,talk,literature,drama"
     ),
     RadioStation(
-        id = "plus",
-        name = "ČRo Plus",
-        streamUrl = "https://rozhlas.stream/plus_mp3_128.mp3",
-        backupUrl = "https://rozhlas.stream/plus_high.aac",
-        faviconUrl = "https://portal.rozhlas.cz/sites/default/files/favicon_plus.png",
+        id = "radiozurnal",
+        name = "ČRo Radiožurnál",
+        streamUrl = "https://rozhlas.stream/radiozurnal_high.aac",
+        backupUrl = "https://rozhlas.stream/radiozurnal_mp3_128.mp3",
+        faviconUrl = "https://portal.rozhlas.cz/sites/default/files/favicon_radiozurnal.png",
         qualityLabel = "128 kbps",
         variants = listOf(
-            StreamVariant("64 kbps AAC", "https://rozhlas.stream/plus_low.aac", 64),
-            StreamVariant("128 kbps MP3", "https://rozhlas.stream/plus_mp3_128.mp3", 128)
-        )
+            StreamVariant("64 kbps AAC", "https://rozhlas.stream/radiozurnal_low.aac", 64),
+            StreamVariant("128 kbps MP3", "https://rozhlas.stream/radiozurnal_mp3_128.mp3", 128),
+            StreamVariant("256 kbps MP3", "https://rozhlas.stream/radiozurnal_mp3_256.mp3", 256)
+        ),
+        countryCode = "CZ",
+        genre = RadioGenre.SPOKEN,
+        tags = "news,talk,spoken,pop"
+    ),
+    RadioStation(
+        id = "cro_pohoda",
+        name = "ČRo Pohoda",
+        streamUrl = "https://rozhlas.stream/pohoda_mp3_128.mp3",
+        backupUrl = "https://rozhlas.stream/pohoda_low.aac",
+        faviconUrl = "https://portal.rozhlas.cz/sites/default/files/favicon_dvojka.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.OLDIES,
+        tags = "oldies,retro,spoken,humor"
+    ),
+    RadioStation(
+        id = "pigy_pohadky",
+        name = "Pigy Rádio Pohádky",
+        streamUrl = "https://ice.actve.net/web-pg-pohadky",
+        backupUrl = "http://ice.actve.net/web-pg-pohadky",
+        faviconUrl = "https://www.pigy.cz/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,children,fairy"
+    ),
+    RadioStation(
+        id = "cro_junior",
+        name = "ČRo Rádio Junior",
+        streamUrl = "https://rozhlas.stream/radiojunior_mp3_128.mp3",
+        backupUrl = "https://rozhlas.stream/radiojunior_low.aac",
+        faviconUrl = "https://portal.rozhlas.cz/sites/default/files/favicon_dvojka.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,children"
+    ),
+    RadioStation(
+        id = "proglas",
+        name = "Rádio Proglas",
+        streamUrl = "https://icecast2.play.cz/proglas128.mp3",
+        backupUrl = "http://icecast1.play.cz/proglas128.mp3",
+        faviconUrl = "https://www.proglas.cz/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.SPOKEN,
+        tags = "spoken,talk,folk"
+    ),
+    RadioStation(
+        id = "cro_vltava",
+        name = "ČRo Vltava",
+        streamUrl = "https://rozhlas.stream/vltava_mp3_128.mp3",
+        backupUrl = "https://rozhlas.stream/vltava_high.aac",
+        faviconUrl = "https://portal.rozhlas.cz/sites/default/files/favicon_plus.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.JAZZ_CLASSICAL,
+        tags = "classic,jazz,spoken,literature,drama"
+    ),
+    RadioStation(
+        id = "sro_devin",
+        name = "SRo3 Rádio Devín",
+        streamUrl = "https://icecast.stv.livebox.sk/devin_128.mp3",
+        backupUrl = "http://live.slovakradio.sk:8000/Devin_128.mp3",
+        faviconUrl = "https://www.rtvs.sk/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "SK",
+        genre = RadioGenre.JAZZ_CLASSICAL,
+        tags = "classic,jazz,spoken,literature,drama"
+    ),
+    RadioStation(
+        id = "sro_slovensko",
+        name = "SRo1 Rádio Slovensko",
+        streamUrl = "https://icecast.stv.livebox.sk/slovensko_128.mp3",
+        backupUrl = "http://live.slovakradio.sk:8000/Slovensko_128.mp3",
+        faviconUrl = "https://www.rtvs.sk/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "SK",
+        genre = RadioGenre.SPOKEN,
+        tags = "news,talk,spoken,pop"
     ),
     RadioStation(
         id = "impuls",
@@ -257,7 +517,9 @@ val defaultCzechStations: List<RadioStation> = listOf(
         variants = listOf(
             StreamVariant("64 kbps", "https://icecast1.play.cz/impuls64.mp3", 64),
             StreamVariant("128 kbps", "https://icecast1.play.cz/impuls128.mp3", 128)
-        )
+        ),
+        countryCode = "CZ",
+        genre = RadioGenre.POP
     ),
     RadioStation(
         id = "cesky_impuls",
@@ -265,7 +527,9 @@ val defaultCzechStations: List<RadioStation> = listOf(
         streamUrl = "https://icecast6.play.cz/cesky-impuls.mp3",
         backupUrl = "http://icecast1.play.cz/cesky-impuls.mp3",
         faviconUrl = "https://www.impuls.cz/apple-touch-icon.png",
-        qualityLabel = "128 kbps"
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.OLDIES
     ),
     RadioStation(
         id = "evropa2",
@@ -273,7 +537,9 @@ val defaultCzechStations: List<RadioStation> = listOf(
         streamUrl = "https://ice.actve.net/fm-evropa2-128",
         backupUrl = "http://ice.actve.net/fm-evropa2-128",
         faviconUrl = "https://www.evropa2.cz/apple-touch-icon.png",
-        qualityLabel = "128 kbps"
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.POP
     ),
     RadioStation(
         id = "frekvence1",
@@ -281,7 +547,9 @@ val defaultCzechStations: List<RadioStation> = listOf(
         streamUrl = "https://ice.actve.net/fm-frekvence1-128",
         backupUrl = "http://ice.actve.net/fm-frekvence1-128",
         faviconUrl = "https://www.frekvence1.cz/apple-touch-icon.png",
-        qualityLabel = "128 kbps"
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.POP
     ),
     RadioStation(
         id = "blanik",
@@ -293,7 +561,9 @@ val defaultCzechStations: List<RadioStation> = listOf(
         variants = listOf(
             StreamVariant("64 kbps", "https://ice.abradio.cz/blanikfm64.mp3", 64),
             StreamVariant("128 kbps", "https://ice.abradio.cz/blanikfm128.mp3", 128)
-        )
+        ),
+        countryCode = "CZ",
+        genre = RadioGenre.OLDIES
     ),
     RadioStation(
         id = "beat",
@@ -301,47 +571,9 @@ val defaultCzechStations: List<RadioStation> = listOf(
         streamUrl = "https://icecast2.play.cz/radiobeat128.mp3",
         backupUrl = "http://icecast5.play.cz/radiobeat128.mp3",
         faviconUrl = "https://www.radiobeat.cz/apple-touch-icon.png",
-        qualityLabel = "128 kbps"
-    ),
-    RadioStation(
-        id = "country",
-        name = "Country Radio",
-        streamUrl = "https://icecast4.play.cz/country128.mp3",
-        backupUrl = "http://icecast2.play.cz/country128.mp3",
-        faviconUrl = "https://www.countryradio.cz/apple-touch-icon.png",
-        qualityLabel = "128 kbps"
-    ),
-    RadioStation(
-        id = "kiss",
-        name = "Rádio Kiss",
-        streamUrl = "https://icecast4.play.cz/kiss128.mp3",
-        backupUrl = "http://icecast1.play.cz/kiss128.mp3",
-        faviconUrl = "https://www.kiss.cz/apple-touch-icon.png",
-        qualityLabel = "128 kbps"
-    ),
-    RadioStation(
-        id = "signal",
-        name = "Signál Rádio",
-        streamUrl = "https://icecast1.play.cz/signal128.mp3",
-        backupUrl = "http://icecast6.play.cz/signal128.mp3",
-        faviconUrl = "https://www.signalradio.cz/apple-touch-icon.png",
-        qualityLabel = "128 kbps"
-    ),
-    RadioStation(
-        id = "bonton",
-        name = "Rádio Bonton",
-        streamUrl = "https://ice.actve.net/fm-bonton-128",
-        backupUrl = "http://ice.actve.net/fm-bonton-128",
-        faviconUrl = "https://www.radiobonton.cz/apple-touch-icon.png",
-        qualityLabel = "128 kbps"
-    ),
-    RadioStation(
-        id = "fajn",
-        name = "Fajn Radio",
-        streamUrl = "https://ice.abradio.cz/fajn128.mp3",
-        backupUrl = "http://ice.abradio.cz/fajn128.mp3",
-        faviconUrl = "https://fajnradio.cz/apple-touch-icon.png",
-        qualityLabel = "128 kbps"
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.ROCK
     ),
     RadioStation(
         id = "rockzone",
@@ -349,35 +581,89 @@ val defaultCzechStations: List<RadioStation> = listOf(
         streamUrl = "https://icecast5.play.cz/rockzone128.mp3",
         backupUrl = "http://icecast1.play.cz/rockzone128.mp3",
         faviconUrl = "https://www.rockzone.cz/apple-touch-icon.png",
-        qualityLabel = "128 kbps"
-    ),
-    RadioStation(
-        id = "humor",
-        name = "Rádio Humor",
-        streamUrl = "https://ice4.abradio.cz/humor128.mp3",
-        backupUrl = "http://mp3stream4.abradio.cz/humor128.mp3",
-        faviconUrl = "https://www.abradio.cz/static/images/logo/humor.png",
         qualityLabel = "128 kbps",
-        variants = listOf(
-            StreamVariant("64 kbps", "https://ice4.abradio.cz/humor64.mp3", 64),
-            StreamVariant("128 kbps", "https://ice4.abradio.cz/humor128.mp3", 128)
-        )
+        countryCode = "CZ",
+        genre = RadioGenre.ROCK
     ),
     RadioStation(
-        id = "povidka",
-        name = "Rádio Povídka",
-        streamUrl = "https://ice3.abradio.cz/povidka128.mp3",
-        backupUrl = "http://mp3stream3.abradio.cz/povidka128.mp3",
-        faviconUrl = "https://www.abradio.cz/static/images/logo/povidka.png",
-        qualityLabel = "128 kbps"
+        id = "country",
+        name = "Country Radio",
+        streamUrl = "https://icecast4.play.cz/country128.mp3",
+        backupUrl = "http://icecast2.play.cz/country128.mp3",
+        faviconUrl = "https://www.countryradio.cz/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.COUNTRY
     ),
     RadioStation(
-        id = "pohadka",
-        name = "Rádio Pohádka",
-        streamUrl = "https://ice3.abradio.cz/pohadka128.mp3",
-        backupUrl = "http://mp3stream3.abradio.cz/pohadka128.mp3",
-        faviconUrl = "https://www.abradio.cz/static/images/logo/pohadka.png",
-        qualityLabel = "128 kbps"
+        id = "kiss",
+        name = "Rádio Kiss",
+        streamUrl = "https://icecast4.play.cz/kiss128.mp3",
+        backupUrl = "http://icecast1.play.cz/kiss128.mp3",
+        faviconUrl = "https://www.kiss.cz/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.POP
+    ),
+    RadioStation(
+        id = "signal",
+        name = "Signál Rádio",
+        streamUrl = "https://icecast1.play.cz/signal128.mp3",
+        backupUrl = "http://icecast6.play.cz/signal128.mp3",
+        faviconUrl = "https://www.signalradio.cz/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.OLDIES
+    ),
+    RadioStation(
+        id = "bonton",
+        name = "Rádio Bonton",
+        streamUrl = "https://ice.actve.net/fm-bonton-128",
+        backupUrl = "http://ice.actve.net/fm-bonton-128",
+        faviconUrl = "https://www.radiobonton.cz/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.POP
+    ),
+    RadioStation(
+        id = "fajn",
+        name = "Fajn Radio",
+        streamUrl = "https://ice.abradio.cz/fajn128.mp3",
+        backupUrl = "http://ice.abradio.cz/fajn128.mp3",
+        faviconUrl = "https://fajnradio.cz/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "CZ",
+        genre = RadioGenre.POP
+    ),
+    RadioStation(
+        id = "sk_expres",
+        name = "Rádio Expres",
+        streamUrl = "https://stream.bauermedia.sk/expres-hi.mp3",
+        backupUrl = "http://stream.expres.sk:8000/128.mp3",
+        faviconUrl = "https://www.expres.sk/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "SK",
+        genre = RadioGenre.POP
+    ),
+    RadioStation(
+        id = "sk_vlna",
+        name = "Rádio Vlna",
+        streamUrl = "https://stream.bauermedia.sk/vlna-hi.mp3",
+        backupUrl = "http://stream.radiovlna.sk/vlna-hi.mp3",
+        faviconUrl = "https://www.radiovlna.sk/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "SK",
+        genre = RadioGenre.OLDIES
+    ),
+    RadioStation(
+        id = "sk_fun",
+        name = "Fun Rádio",
+        streamUrl = "https://stream.funradio.sk:8000/fun128.mp3",
+        backupUrl = "http://stream.funradio.sk:8000/fun128.mp3",
+        faviconUrl = "https://www.funradio.sk/apple-touch-icon.png",
+        qualityLabel = "128 kbps",
+        countryCode = "SK",
+        genre = RadioGenre.POP
     )
 )
 
