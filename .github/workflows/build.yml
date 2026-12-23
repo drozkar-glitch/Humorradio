@@ -6,18 +6,24 @@ on:
       - "**.md"
       - "**.html"
   workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
 env:
   APP_NAME: "RadioPM"
   BUNDLE_ID: "cz.taximares.radiopm"
   APP_VERSION: "1.4"
   PUBLISH_TO_STORES: "true"
   PUBLISH_GOOGLE: "true"
-  PUBLISH_IOS: "true"
+  PUBLISH_IOS: "false"
   PUBLISH_HUAWEI: "false"
-  PUBLISH_INTERNAL_ONLY: "false"
+  PUBLISH_INTERNAL_ONLY: "true"
   UPLOAD_GP_GRAPHICS: "false"
   FORCE_REFRESH_SCREENSHOTS: "false"
-  BUILD_IOS: "true"
+  BUILD_IOS: "false"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   GRADLE_OPTS: "-Djava.net.preferIPv4Stack=true -Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.tentatives=6 -Dorg.gradle.internal.repository.initial.backoff=3000"
 jobs:
@@ -26,12 +32,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/checkout@v7
+      - name: Set up JDK 21 LTS
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
           cache: 'gradle'
       - name: Detect Package Name and Prepare Build Number
         run: |
@@ -46,7 +52,7 @@ jobs:
           if [ ! -f "gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
             mkdir -p /tmp/gw_init
             echo 'rootProject.name = "init"' > /tmp/gw_init/settings.gradle.kts
-            cd /tmp/gw_init && gradle wrapper --gradle-version 8.7 --no-daemon && cd - > /dev/null
+            GW_VER=$(sed -n 's/.*gradle-\([0-9.]*\)-.*/\1/p' gradle/wrapper/gradle-wrapper.properties 2>/dev/null | head -n 1); if [ -z "$GW_VER" ]; then if [ -f "androidApp/build.gradle.kts" ] || grep -q 'version "9\.' build.gradle.kts 2>/dev/null; then GW_VER="9.9.3"; else GW_VER="8.11.1"; fi; fi; cd /tmp/gw_init && gradle wrapper --gradle-version "$GW_VER" --no-daemon && cd - > /dev/null
             cp -f /tmp/gw_init/gradlew . && cp -rf /tmp/gw_init/gradle .
           fi
           chmod +x gradlew
@@ -91,23 +97,357 @@ jobs:
             DETECTED_ALIAS=$(keytool -J-Duser.language=en -list -v -keystore /tmp/android_keystore.jks -storepass "$CM_KEYSTORE_PASSWORD" 2>/dev/null | sed -n 's/^Alias name: //p' | head -n 1 | tr -d '\r\n ')
             if [ -n "$DETECTED_ALIAS" ]; then echo "CM_KEY_ALIAS=$DETECTED_ALIAS" >> $GITHUB_ENV; fi
           fi
+      - name: Ensure Android SDK & Latest Android CLI
+        run: |
+          python3 - << 'PYSDK'
+          import os, re, glob, shutil, hashlib, subprocess, urllib.request, xml.etree.ElementTree as ET
+          NL = chr(10)
+          sdk_dir = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or '/usr/local/lib/android/sdk'
+          os.makedirs(sdk_dir, exist_ok=True)
+          subprocess.run(['sudo', 'chmod', '-R', 'a+rwX', sdk_dir], check=False)
+          open('local.properties', 'w', encoding='utf-8').write(f'sdk.dir={sdk_dir}' + NL)
+          lic_dir = os.path.join(sdk_dir, 'licenses')
+          os.makedirs(lic_dir, exist_ok=True)
+          repo_urls = []
+          for al in ['addons_list-6.xml', 'addons_list-5.xml', 'addons_list-4.xml']:
+              try:
+                  req = urllib.request.Request('https://dl.google.com/android/repository/' + al, headers={'User-Agent': 'Stavitel-SDK'})
+                  rx = ET.fromstring(urllib.request.urlopen(req, timeout=15).read())
+                  for el in rx.iter():
+                      if el.tag.endswith('url') and el.text and 'repository2' in el.text:
+                          u = el.text.strip()
+                          full_u = u if u.startswith('http') else ('https://dl.google.com/android/repository/' + u)
+                          if full_u not in repo_urls: repo_urls.append(full_u)
+              except Exception: pass
+          for fb in ['repository2-5.xml', 'repository2-4.xml', 'repository2-3.xml']:
+              fu = 'https://dl.google.com/android/repository/' + fb
+              if fu not in repo_urls: repo_urls.append(fu)
+          cmd_zips = []
+          for rurl in repo_urls:
+              try:
+                  req = urllib.request.Request(rurl, headers={'User-Agent': 'Stavitel-SDK'})
+                  root = ET.fromstring(urllib.request.urlopen(req, timeout=25).read())
+                  for el in root.iter():
+                      t = el.tag.split('}')[-1]
+                      if t == 'license' and el.attrib.get('id') and el.text:
+                          lid = el.attrib['id']
+                          h1 = hashlib.sha1(el.text.encode('utf-8')).hexdigest()
+                          lp = os.path.join(lic_dir, lid)
+                          cur = open(lp, 'r', encoding='utf-8', errors='ignore').read() if os.path.isfile(lp) else ''
+                          if h1 not in cur:
+                              with open(lp, 'a', encoding='utf-8') as lf: lf.write(NL + h1 + NL)
+                      elif t == 'url' and el.text and 'commandlinetools-linux' in el.text and el.text.strip().endswith('.zip'):
+                          cmd_zips.append(el.text.strip())
+              except Exception: pass
+          try:
+              subprocess.run(['bash', '-c', 'curl -fsSL https://dl.google.com/android/cli/latest/linux_x86_64/install.sh | bash'], capture_output=True, text=True, timeout=60)
+          except Exception: pass
+          home = os.path.expanduser('~')
+          cands_bin = [os.path.join(home, '.local/bin/android'), os.path.join(home, '.android/bin/android'), os.path.join(home, 'bin/android')] + glob.glob('/tmp/cmdtools_ext/**/android', recursive=True)
+          android_bin = next((c for c in cands_bin if os.path.isfile(c) and os.access(c, os.X_OK)), '')
+          if not android_bin and cmd_zips:
+              best_z = max(cmd_zips, key=lambda s: [int(n) for n in re.findall(r'\d+', s)] or [0])
+              dl_url = best_z if best_z.startswith('http') else ('https://dl.google.com/android/repository/' + best_z)
+              try:
+                  urllib.request.urlretrieve(dl_url, '/tmp/cmdtools_latest.zip')
+                  shutil.rmtree('/tmp/cmdtools_ext', ignore_errors=True)
+                  os.makedirs('/tmp/cmdtools_ext', exist_ok=True)
+                  subprocess.run(['unzip', '-q', '-o', '/tmp/cmdtools_latest.zip', '-d', '/tmp/cmdtools_ext'], check=True)
+                  for rd, _, fls in os.walk('/tmp/cmdtools_ext'):
+                      if 'android' in fls:
+                          android_bin = os.path.join(rd, 'android')
+                          os.chmod(android_bin, 0o755)
+                          break
+              except Exception: pass
+          if android_bin:
+              open('/tmp/android_cli_bin.txt', 'w', encoding='utf-8').write(android_bin)
+          gsrc = ''
+          for gp in ['androidApp/build.gradle.kts', 'composeApp/build.gradle.kts', 'app/build.gradle.kts']:
+              if os.path.isfile(gp): gsrc += NL + open(gp, 'r', encoding='utf-8').read()
+          req_plats = []
+          m_rel = re.search(r'release\s*\(\s*(\d+)\s*\)\s*\{[^}]*minorApiLevel\s*=\s*(\d+)', gsrc)
+          if m_rel: req_plats.append(f'{m_rel.group(1)}.{m_rel.group(2)}')
+          for m_cs in re.findall(r'compileSdk\s*=\s*(\d+)', gsrc):
+              req_plats.append(f'{m_cs}.0' if int(m_cs) >= 37 else m_cs)
+          if os.path.isfile('androidApp/build.gradle.kts') and '37.2' not in req_plats: req_plats.append('37.2')
+          if not req_plats: req_plats.append('36')
+          yes_in = ('y' + NL) * 60
+          for rp in dict.fromkeys(req_plats):
+              pdir = os.path.join(sdk_dir, 'platforms', f'android-{rp}')
+              if android_bin and not os.path.isdir(pdir):
+                  for tgt in [f'platforms/android-{rp}', f'platforms;android-{rp}']:
+                      if os.path.isdir(pdir): break
+                      try: subprocess.run([android_bin, f'--sdk={sdk_dir}', 'sdk', 'install', tgt], input=yes_in, capture_output=True, text=True, timeout=120)
+                      except Exception: pass
+          print('Pripravene Android SDK platformy:', ', '.join(req_plats))
+          PYSDK
       - name: Build Android Release AAB and APK
         run: |
-          if [ -f "composeApp/build.gradle.kts" ]; then
-            sed -i "s/versionName = \"[0-9.]*\\.\$ciBuildNumber\"/versionName = \"${APP_VERSION}.\$ciBuildNumber\"/g" composeApp/build.gradle.kts || true
-            sed -i "s/versionName = \"[0-9.]*\\.\\\${ciBuildNumber}\"/versionName = \"${APP_VERSION}.\\\${ciBuildNumber}\"/g" composeApp/build.gradle.kts || true
+          AND_MOD="composeApp"
+          if [ -f "androidApp/build.gradle.kts" ]; then
+            AND_MOD="androidApp"
+          elif [ ! -f "composeApp/build.gradle.kts" ] && [ -f "app/build.gradle.kts" ]; then
+            AND_MOD="app"
+          fi
+          echo "${AND_MOD}" > /tmp/stavitel_and_mod.txt
+          echo "Aktivni Android aplikacni modul: :${AND_MOD}"
+          if [ -f "${AND_MOD}/build.gradle.kts" ]; then
+            sed -i "s/versionName = \"[0-9.]*\\.\$ciBuildNumber\"/versionName = \"${APP_VERSION}.\$ciBuildNumber\"/g" ${AND_MOD}/build.gradle.kts || true
+            sed -i "s/versionName = \"[0-9.]*\\.\\\${ciBuildNumber}\"/versionName = \"${APP_VERSION}.\\\${ciBuildNumber}\"/g" ${AND_MOD}/build.gradle.kts || true
           fi
           for gw_try in 1 2 3; do
-            ./gradlew :composeApp:bundleRelease :composeApp:assembleRelease --no-daemon && break
+            ./gradlew :${AND_MOD}:bundleRelease :${AND_MOD}:assembleRelease --no-daemon && break
             if [ "$gw_try" -eq 3 ]; then exit 1; fi
             echo "⚠️ Vypadek site (dl.google.com), opakuji Android build ($gw_try/3) za 15 s..."
             sleep 15
           done
           VERSION_NAME="${APP_VERSION}.${PROJECT_BUILD_NUMBER}"
+          if [ "$AND_MOD" != "composeApp" ]; then
+            mkdir -p composeApp/build/outputs/bundle/release composeApp/build/outputs/apk/release
+            for f in "${AND_MOD}"/build/outputs/bundle/release/*.aab; do
+              [ -f "$f" ] && cp -f "$f" "composeApp/build/outputs/bundle/release/$(basename "$f" | sed "s/^${AND_MOD}-/composeApp-/")"
+            done
+            for f in "${AND_MOD}"/build/outputs/apk/release/*.apk; do
+              [ -f "$f" ] && cp -f "$f" "composeApp/build/outputs/apk/release/$(basename "$f" | sed "s/^${AND_MOD}-/composeApp-/")"
+            done
+          fi
           mv composeApp/build/outputs/apk/release/composeApp-release.apk "composeApp/build/outputs/apk/release/${APP_NAME}-${VERSION_NAME}.apk"
           mv composeApp/build/outputs/bundle/release/composeApp-release.aab "composeApp/build/outputs/bundle/release/${APP_NAME}-${VERSION_NAME}.aab"
+      - name: Android CLI Analyze, 16 KB & Preview Audit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_FULL: ${{ github.repository }}
+          RUN_CLI_PREVIEWS: "false"
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, io, glob, time, json, base64, shutil, zipfile, subprocess, urllib.request, urllib.parse
+          NL, LT, GT = chr(10), chr(60), chr(62)
+          sdk_dir = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or '/usr/local/lib/android/sdk'
+          run_previews = (os.environ.get('RUN_CLI_PREVIEWS', 'true').lower() == 'true')
+          and_mod = open('/tmp/stavitel_and_mod.txt', 'r').read().strip() if os.path.isfile('/tmp/stavitel_and_mod.txt') else ('androidApp' if os.path.isfile('androidApp/build.gradle.kts') else 'composeApp')
+          prev_dir = os.path.abspath('composeApp/build/outputs/previews')
+          shutil.rmtree(prev_dir, ignore_errors=True)
+          os.makedirs(prev_dir, exist_ok=True)
+          aab_list = sorted(glob.glob('composeApp/build/outputs/bundle/release/*.aab'))
+          apk_list = sorted(glob.glob('composeApp/build/outputs/apk/release/*.apk'))
+          aab_path = aab_list[0] if aab_list else ''
+          apk_path = apk_list[0] if apk_list else ''
+          def fmt_mb(sz): return f'{sz / 1048576.0:.2f} MB ({sz:,} B)'
+          def parse_elf(raw):
+              if len(raw) < 64 or raw[:4] != bytes([127, 69, 76, 70]): return {'elf': False}
+              cls = raw[4]
+              end = 'little' if raw[5] == 1 else 'big'
+              aligns = []
+              if cls == 2:
+                  phoff, phent, phnum = int.from_bytes(raw[32:40], end), int.from_bytes(raw[54:56], end), int.from_bytes(raw[56:58], end)
+                  for i in range(phnum):
+                      o = phoff + i * phent
+                      if o + 56 <= len(raw) and int.from_bytes(raw[o:o+4], end) == 1: aligns.append(int.from_bytes(raw[o+48:o+56], end))
+              elif cls == 1:
+                  phoff, phent, phnum = int.from_bytes(raw[28:32], end), int.from_bytes(raw[42:44], end), int.from_bytes(raw[44:46], end)
+                  for i in range(phnum):
+                      o = phoff + i * phent
+                      if o + 32 <= len(raw) and int.from_bytes(raw[o:o+4], end) == 1: aligns.append(int.from_bytes(raw[o+28:o+32], end))
+              min_al = min(aligns) if aligns else 0
+              is64 = (cls == 2)
+              return {'elf': True, 'bits': 64 if is64 else 32, 'align': min_al, 'ok16k': (not is64) or (min_al >= 16384)}
+
+          rep = ['### 🛡️ Audit Android Release (16 KB, R8, Oprávnění & Google Android CLI)']
+          rep.append('RUN_ID: ' + os.environ.get('GITHUB_RUN_ID', ''))
+          rep.append('')
+          inline_previews, found_pngs, found_trees = [], [], []
+          if aab_path and os.path.isfile(aab_path):
+              so_rows, apk_issues, all_ok = [], [], True
+              rep.append('- **AAB balíček:** `' + os.path.basename(aab_path) + '` — **' + fmt_mb(os.path.getsize(aab_path)) + '**')
+              with zipfile.ZipFile(aab_path, 'r') as za:
+                  names = za.namelist()
+                  dex_f = [n for n in names if n.startswith('base/dex/') and n.endswith('.dex')]
+                  dex_b = sum(za.getinfo(n).file_size for n in dex_f)
+                  rep.append(f'- **DEX kód v AAB:** {len(dex_f)}x — {fmt_mb(dex_b)}')
+                  for n in sorted(names):
+                      if n.startswith('base/lib/') and n.endswith('.so'):
+                          parts = n.split('/')
+                          ed = parse_elf(za.read(n))
+                          if ed.get('elf'):
+                              al = ed['align']
+                              if not ed['ok16k']: all_ok = False
+                              so_rows.append(f'  - `{parts[2]}/{parts[-1]}` ({ed["bits"]}-bit): **{al // 1024} KB** — ' + ('✅ 16 KB OK' if ed['ok16k'] else '❌ JEN 4 KB!'))
+              if apk_path and os.path.isfile(apk_path):
+                  rep.append('- **APK balíček:** `' + os.path.basename(apk_path) + '` — **' + fmt_mb(os.path.getsize(apk_path)) + '**')
+                  with open(apk_path, 'rb') as fa, zipfile.ZipFile(apk_path, 'r') as zp:
+                      for zi in zp.infolist():
+                          if zi.filename.startswith('lib/') and zi.filename.endswith('.so') and zi.compress_type == 0:
+                              is64 = ('arm64-v8a' in zi.filename or 'x86_64' in zi.filename)
+                              fa.seek(zi.header_offset + 26)
+                              ln_b = fa.read(4)
+                              doff = zi.header_offset + 30 + int.from_bytes(ln_b[0:2], 'little') + int.from_bytes(ln_b[2:4], 'little')
+                              if is64 and (doff % 16384 != 0):
+                                  all_ok = False; apk_issues.append(f'  - `{zi.filename}`: ZIP offset {doff} není zarovnán na 16 KB')
+              rep.append('- **16 KB stránky paměti:** ' + (('🟢 VYHOVUJE (' + str(len(so_rows)) + ' .so knihoven)') if (all_ok and so_rows) else ('🟢 VYHOVUJE (čistý kód bez .so knihoven)' if all_ok else '🔴 NEVYHOVUJE!')))
+              rep.extend(so_rows); rep.extend(apk_issues)
+
+              abin = open('/tmp/android_cli_bin.txt', 'r').read().strip() if os.path.isfile('/tmp/android_cli_bin.txt') else ''
+              if abin and os.path.isfile(abin):
+                  try:
+                      an = subprocess.run([abin, f'--sdk={sdk_dir}', 'analyze', '--format=json', aab_path], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
+                      if an.returncode == 0 and an.stdout.strip():
+                          ad = json.loads(an.stdout.strip())
+                          r0 = (ad.get('results') or [{}])[0]
+                          bres = (r0.get('optimization') or {}).get('bundleAnalysisResult') or {}
+                          r8m = bres.get('r8DexMarkerMetadata') or {}
+                          r8j = bres.get('r8Json') or {}
+                          r8s = r8j.get('stats') or {}
+                          ainfo = (r0.get('basic') or {}).get('appInfo') or {}
+                          perms = [p.get('name', '') for p in (r0.get('permissions') or []) if p.get('name')]
+                          rep.append('')
+                          rep.append('#### 🔍 Výsledek `android analyze`:')
+                          rep.append(f'- **Identifikace:** `{ainfo.get("packageName", "?")}` • verze `{ainfo.get("versionName", "?")}` (`versionCode {ainfo.get("versionCode", "?")}`) • AGP `{bres.get("agpVersion", "?")}`')
+                          if r8m.get('r8Enabled'):
+                              sh_pct = round(float(r8s.get('shrinkingRatio', 0)) * 100, 1)
+                              ob_pct = round(float(r8s.get('obfuscationRatio', 0)) * 100, 1)
+                              rep.append(f'- **R8 Minifikace:** 🟢 **Zapnuto** (Full Mode: `{r8m.get("fullModeEnabled")}`, R8 `{r8j.get("version", "?")}`, redukce `{sh_pct} %`, obfuskace `{ob_pct} %`)')
+                          else:
+                              rep.append('- **R8 Minifikace:** ⚪ Vypnuto (pouze D8 kompilace)')
+                          ext_perms = [p for p in perms if not p.endswith('.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION')]
+                          if not ext_perms:
+                              rep.append('- **Oprávnění v AndroidManifest.xml:** 🟢 Žádná citlivá oprávnění (čistý manifest)')
+                          else:
+                              rep.append('- **Oprávnění v AndroidManifest.xml (' + str(len(ext_perms)) + 'x):** `' + '`, `'.join(ext_perms) + '`')
+                  except Exception as e_an:
+                      rep.append(f'- ⚠️ `android analyze` upozornění: `{e_an}`')
+
+                  rep.append('')
+                  if not run_previews:
+                      rep.append('#### 🎨 Náhledy `@Preview`: přeskočeno v režimu Publikace do obchodů (rychlá cesta)')
+                  else:
+                      has_prev_src = False
+                      for sroot in ['androidApp/src', 'composeApp/src', 'app/src']:
+                          if not os.path.isdir(sroot): continue
+                          for rd, _, fls in os.walk(sroot):
+                              for fn in fls:
+                                  if fn.endswith('.kt'):
+                                      try:
+                                          if '@Preview' in open(os.path.join(rd, fn), 'r', encoding='utf-8', errors='ignore').read():
+                                              has_prev_src = True; break
+                                      except Exception: pass
+                              if has_prev_src: break
+                          if has_prev_src: break
+                      if not has_prev_src:
+                          rep.append('#### 🎨 Náhledy `@Preview`: v projektu zatím nejsou žádné `@Preview` funkce')
+                      else:
+                          rep.append(f'#### 🎨 Google Android CLI `@Preview` render (`:{and_mod}` → PNG):')
+                          try:
+                              t_p0 = time.time()
+                              lr = subprocess.run([abin, f'--sdk={sdk_dir}', 'preview', 'list', '--all', '--format=json', f':{and_mod}'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                              fqns, labels_by_fqn = [], {}
+                              if lr.returncode == 0 and (lr.stdout or '').strip():
+                                  out_l = lr.stdout.strip()
+                                  dec = json.JSONDecoder()
+                                  for pos in range(len(out_l)):
+                                      if out_l[pos] == '{':
+                                          try:
+                                              lobj, _ = dec.raw_decode(out_l[pos:])
+                                              for pv in (lobj.get('previews') or []):
+                                                  mf = pv.get('methodFqn', '')
+                                                  if mf and mf not in fqns:
+                                                      fqns.append(mf)
+                                                      labels_by_fqn[mf] = pv.get('name') or mf.split('.')[-1]
+                                              break
+                                          except Exception: pass
+                              fqns = fqns[:6]
+                              if not fqns:
+                                  rep.append('- ℹ️ `android preview list` nenašel žádné bezparametrové `@Preview` funkce.')
+                              else:
+                                  rcmd = [abin, f'--sdk={sdk_dir}', 'preview', 'render', '--component-tree', '--format=json', f'--output={prev_dir}'] + [f'--fqn={f}' for f in fqns] + [f':{and_mod}']
+                                  rr = subprocess.run(rcmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
+                                  subprocess.run([abin, f'--sdk={sdk_dir}', 'preview', 'release'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                                  dt_p = time.time() - t_p0
+                                  for rd, _, fls in os.walk(prev_dir):
+                                      for fn in sorted(fls):
+                                          fp = os.path.join(rd, fn)
+                                          if fn.lower().endswith('.png'): found_pngs.append(fp)
+                                          elif fn.lower().endswith('.json'): found_trees.append(fp)
+                                  rep.append(f'- **Vykresleno:** `{len(found_pngs)}` PNG snímků za `{dt_p:.1f} s` (exit `{rr.returncode}`)')
+                                  for idx_p, fp in enumerate(found_pngs[:6]):
+                                      raw_b = open(fp, 'rb').read()
+                                      w_px = int.from_bytes(raw_b[16:20], 'big') if len(raw_b) >= 24 and raw_b[:8] == b'\x89PNG\r\n\x1a\n' else 0
+                                      h_px = int.from_bytes(raw_b[20:24], 'big') if w_px else 0
+                                      dims = f'{w_px}x{h_px} px' if w_px else 'PNG'
+                                      kb_val = round(len(raw_b) / 1024.0, 1)
+                                      bn = os.path.basename(fp)
+                                      rep.append(f'  - `{bn}` — **{dims}**, {kb_val} KB')
+                                      d_uri = ''
+                                      try:
+                                          from PIL import Image
+                                          im = Image.open(io.BytesIO(raw_b)).convert('RGB')
+                                          im.thumbnail((420, 960))
+                                          jb_io = io.BytesIO()
+                                          im.save(jb_io, format='JPEG', quality=80, optimize=True)
+                                          jb = jb_io.getvalue()
+                                          if len(jb) > 0 and len(jb) <= 48000:
+                                              d_uri = 'data:image/jpeg;base64,' + base64.b64encode(jb).decode('ascii')
+                                      except Exception: pass
+                                      if not d_uri:
+                                          tmp_jp = f'/tmp/stavitel_pv_{idx_p}.jpg'
+                                          for conv_cmd in [
+                                              ['ffmpeg', '-y', '-loglevel', 'error', '-i', fp, '-vf', 'scale=420:-1', '-q:v', '6', tmp_jp],
+                                              ['convert', fp, '-resize', '420x', '-quality', '80', tmp_jp]
+                                          ]:
+                                              if os.path.isfile(tmp_jp): os.remove(tmp_jp)
+                                              try:
+                                                  subprocess.run(conv_cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                                                  if os.path.isfile(tmp_jp) and os.path.getsize(tmp_jp) > 0 and os.path.getsize(tmp_jp) <= 48000:
+                                                      d_uri = 'data:image/jpeg;base64,' + base64.b64encode(open(tmp_jp, 'rb').read()).decode('ascii')
+                                                      break
+                                              except Exception: pass
+                                      if not d_uri and len(raw_b) <= 65000:
+                                          d_uri = 'data:image/png;base64,' + base64.b64encode(raw_b).decode('ascii')
+                                      if d_uri:
+                                          lbl_short = bn.rsplit('_', 2)[0] if '_' in bn else bn
+                                          inline_previews.append({'name': bn, 'label': lbl_short, 'dims': dims, 'kb': kb_val, 'data_uri': d_uri})
+                          except Exception as e_pv:
+                              rep.append(f'- ⚠️ `android preview` upozornění: `{e_pv}`')
+
+          md = NL.join(rep) + NL
+          print(md)
+          open('composeApp/build/outputs/android_cli_report.md', 'w', encoding='utf-8').write(md)
+          sp = os.environ.get('GITHUB_STEP_SUMMARY', '')
+          if sp:
+              with open(sp, 'a', encoding='utf-8') as sf: sf.write(md)
+          gh_tok, repo_full = os.environ.get('GH_TOKEN', '').strip(), os.environ.get('REPO_FULL', '').strip()
+          if gh_tok and repo_full and aab_path:
+              def gh_api(url, method='GET', data=None, ctype='application/json'):
+                  h = {'Authorization': f'Bearer {gh_tok}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'Stavitel-AndroidCLI-Audit'}
+                  if data is not None: h['Content-Type'] = ctype
+                  req = urllib.request.Request(url, data=data, headers=h, method=method)
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      raw = r.read()
+                      return json.loads(raw.decode('utf-8')) if raw else {}
+              try:
+                  rel_body = md
+                  if inline_previews:
+                      marker = LT + '!--STAVITEL_PREVIEWS_JSON:' + json.dumps(inline_previews) + ':END_STAVITEL_PREVIEWS--' + GT
+                      if len(rel_body) + len(marker) < 118000:
+                          rel_body = rel_body + NL + marker
+                  rel = None
+                  try: rel = gh_api(f'https://api.github.com/repos/{repo_full}/releases/tags/diag-latest')
+                  except Exception: rel = None
+                  payload = json.dumps({'tag_name': 'diag-latest', 'name': 'Android CLI Audit & @Preview', 'body': rel_body, 'prerelease': True}).encode('utf-8')
+                  rel_obj = gh_api(f'https://api.github.com/repos/{repo_full}/releases/{rel["id"]}', method='PATCH', data=payload) if (rel and rel.get('id')) else gh_api(f'https://api.github.com/repos/{repo_full}/releases', method='POST', data=payload)
+                  rid = rel_obj.get('id') if isinstance(rel_obj, dict) else None
+                  if rid and (found_pngs or found_trees):
+                      for old_a in (rel_obj.get('assets') or []):
+                          if isinstance(old_a, dict) and old_a.get('id'):
+                              try: gh_api(f'https://api.github.com/repos/{repo_full}/releases/assets/{old_a["id"]}', method='DELETE')
+                              except Exception: pass
+                      for afp in (found_pngs + found_trees)[:10]:
+                          anm = os.path.basename(afp)
+                          ct = 'image/png' if anm.lower().endswith('.png') else 'application/json'
+                          gh_api(f'https://uploads.github.com/repos/{repo_full}/releases/{rid}/assets?name={urllib.parse.quote(anm)}', method='POST', data=open(afp, 'rb').read(), ctype=ct)
+              except Exception as e_gh: print('diag-latest warn:', e_gh)
+          PYEOF
       - name: Upload Android Artifacts (.apk & .aab)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.APP_NAME }}-Android-APK-AAB
           path: |
@@ -248,15 +588,15 @@ jobs:
   build-ios:
     name: iOS Release (.ipa & TestFlight)
     runs-on: macos-latest
-    if: true
+    if: false
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/checkout@v7
+      - name: Set up JDK 21 LTS
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
           cache: 'gradle'
       - name: Fetch Signing Keys from Private Vault (ios-keys)
         env:
@@ -279,6 +619,32 @@ jobs:
           export PATH="$HOME/Library/Python/3.9/bin:$HOME/Library/Python/3.11/bin:$HOME/Library/Python/3.12/bin:$HOME/Library/Python/3.13/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
           BUILD_NUM=$(( ${GITHUB_RUN_NUMBER:-1} + 100 ))
           export PROJECT_BUILD_NUMBER="${BUILD_NUM}"
+          python3 - << 'PYMACSDK'
+          import os, hashlib, urllib.request, xml.etree.ElementTree as ET
+          sdk_d = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or os.path.expanduser('~/Library/Android/sdk')
+          os.makedirs(os.path.join(sdk_d, 'licenses'), exist_ok=True)
+          open('local.properties', 'w', encoding='utf-8').write('sdk.dir=' + sdk_d + chr(10))
+          urls = ['https://dl.google.com/android/repository/repository2-4.xml', 'https://dl.google.com/android/repository/repository2-3.xml']
+          for al in ['addons_list-6.xml', 'addons_list-5.xml']:
+              try:
+                  rx = ET.fromstring(urllib.request.urlopen('https://dl.google.com/android/repository/' + al, timeout=15).read())
+                  for el in rx.iter():
+                      if el.tag.endswith('url') and el.text and 'repository2' in el.text:
+                          u = el.text.strip()
+                          urls.insert(0, u if u.startswith('http') else ('https://dl.google.com/android/repository/' + u))
+              except Exception: pass
+          for u in dict.fromkeys(urls):
+              try:
+                  rt = ET.fromstring(urllib.request.urlopen(u, timeout=20).read())
+                  for el in rt.iter():
+                      if el.tag.endswith('license') and el.attrib.get('id') and el.text:
+                          lp = os.path.join(sdk_d, 'licenses', el.attrib['id'])
+                          h1 = hashlib.sha1(el.text.encode('utf-8')).hexdigest()
+                          cur = open(lp, 'r', errors='ignore').read() if os.path.isfile(lp) else ''
+                          if h1 not in cur:
+                              with open(lp, 'a', encoding='utf-8') as f: f.write(chr(10) + h1 + chr(10))
+              except Exception: pass
+          PYMACSDK
           if [ -f "composeApp/build.gradle.kts" ]; then
             DETECTED_PKG=$(sed -n 's/.*applicationId[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' composeApp/build.gradle.kts | head -n 1 | tr -d '\r\n ')
             if [ -n "$DETECTED_PKG" ]; then export BUNDLE_ID="$DETECTED_PKG"; echo "BUNDLE_ID=${DETECTED_PKG}" >> $GITHUB_ENV; fi
@@ -287,7 +653,7 @@ jobs:
           if [ ! -f "gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
             mkdir -p /tmp/gw_init
             echo 'rootProject.name = "init"' > /tmp/gw_init/settings.gradle.kts
-            cd /tmp/gw_init && gradle wrapper --gradle-version 8.7 --no-daemon && cd - > /dev/null
+            GW_VER=$(sed -n 's/.*gradle-\([0-9.]*\)-.*/\1/p' gradle/wrapper/gradle-wrapper.properties 2>/dev/null | head -n 1); if [ -z "$GW_VER" ]; then if [ -f "androidApp/build.gradle.kts" ] || grep -q 'version "9\.' build.gradle.kts 2>/dev/null; then GW_VER="9.9.3"; else GW_VER="8.11.1"; fi; fi; cd /tmp/gw_init && gradle wrapper --gradle-version "$GW_VER" --no-daemon && cd - > /dev/null
             cp -f /tmp/gw_init/gradlew . && cp -rf /tmp/gw_init/gradle .
           fi
           chmod +x gradlew
@@ -903,8 +1269,8 @@ jobs:
           fi
       - name: Upload iOS Artifact (.ipa)
         if: env.BUILD_IOS == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.APP_NAME }}-iOS-IPA
           path: build/ios/ipa/*.ipa
-# Sync: 2026-11-27T12:55:12.183Z
+# Sync: 2026-12-23T10:13:12.577Z
