@@ -35,6 +35,15 @@ internal object AudiobookStorageAndroid {
         list
     }
 
+    private fun stableHash64Hex(input: String): String {
+        var h = -3750763034362895579L // FNV-1a 64-bit offset basis
+        for (ch in input) {
+            h = h xor ch.code.toLong()
+            h *= 1099511628211L
+        }
+        return java.lang.Long.toUnsignedString(h, 16)
+    }
+
     private fun releaseRetrieverSafely(mmr: MediaMetadataRetriever) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -53,7 +62,7 @@ internal object AudiobookStorageAndroid {
     }
 
     private fun coverCacheFile(context: Context, coverKey: String): File {
-        return File(coversDir(context), "cov_${coverKey.hashCode().toUInt()}.jpg")
+        return File(coversDir(context), "cov_${stableHash64Hex(coverKey)}.jpg")
     }
 
     private fun hasCachedCover(context: Context, coverKey: String): Boolean {
@@ -110,6 +119,14 @@ internal object AudiobookStorageAndroid {
         if (cached.exists() && cached.length() > 0L) {
             try {
                 return cached.readBytes()
+            } catch (_: Exception) {
+            }
+        }
+        // Fallback na starší 32-bit název cache souboru z předchozích verzí
+        val legacyCached = File(coversDir(context), "cov_${key.hashCode().toUInt()}.jpg")
+        if (legacyCached.exists() && legacyCached.length() > 0L) {
+            try {
+                return legacyCached.readBytes()
             } catch (_: Exception) {
             }
         }
@@ -185,7 +202,7 @@ internal object AudiobookStorageAndroid {
                 val ext = displayName.substringAfterLast('.', "mp3").lowercase()
                 val cleanTitle = displayName.substringBeforeLast('.').replace('_', ' ').trim()
                 val uriStr = uri.toString()
-                val itemId = "and_file_${uriStr.hashCode()}"
+                val itemId = "and_file_${stableHash64Hex(uriStr)}"
                 val (albumName, rawPic) = extractEmbeddedMetaFromUri(context, uri, wantCover = true)
                 val covKey = if (albumName.isNotBlank()) {
                     "book_${albumName.lowercase()}"
@@ -330,7 +347,7 @@ internal object AudiobookStorageAndroid {
                 val uriStr = docUri.toString()
                 out.add(
                     AudiobookItem(
-                        id = "and_file_${uriStr.hashCode()}",
+                        id = "and_file_${stableHash64Hex(uriStr)}",
                         title = fullChapterTitle.ifEmpty { name },
                         groupTitle = bookTitle,
                         sourceUri = uriStr,
@@ -389,7 +406,7 @@ internal object AudiobookStorageAndroid {
                                 }
                                 attemptList.add(
                                     AudiobookItem(
-                                        id = "and_zip_${(uriStr + "::" + entryName).hashCode()}",
+                                        id = "and_zip_${stableHash64Hex("$uriStr::$entryName")}",
                                         title = chTitle.ifEmpty { leaf },
                                         groupTitle = zipGroupTitle,
                                         sourceUri = uriStr,
@@ -480,7 +497,7 @@ internal object AudiobookStorageAndroid {
         val cacheDir = File(context.cacheDir, "audiobook_zip_cache")
         if (!cacheDir.exists()) cacheDir.mkdirs()
         val safeExt = item.extension.ifBlank { "mp3" }.lowercase()
-        val targetFile = File(cacheDir, "chapter_${item.id.hashCode().toUInt()}.$safeExt")
+        val targetFile = File(cacheDir, "chapter_${stableHash64Hex(item.id)}.$safeExt")
         if (targetFile.exists() && targetFile.length() > 0L) {
             return Uri.fromFile(targetFile)
         }

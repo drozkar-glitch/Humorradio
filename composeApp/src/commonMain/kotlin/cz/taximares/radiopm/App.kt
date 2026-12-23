@@ -464,8 +464,27 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
     val displayRds = remember(isPlaying, rdsText, currentStation.name) {
         filterSongRds(isPlaying, rdsText, currentStation.name)
     }
-    val booksCount = remember(audiobooks) {
-        groupAudiobooksIntoBooks(audiobooks).size
+    val groupedBooks = remember(audiobooks, currentAudiobook?.id) {
+        groupAudiobooksIntoBooks(audiobooks, currentAudiobook?.id)
+    }
+    val booksCount = groupedBooks.size
+    val resumeCandidate = remember(audiobooks, currentAudiobook) {
+        findBestResumeAudiobook(audiobooks, currentAudiobook)
+    }
+    val currentBookProgressLabel = remember(groupedBooks, currentAudiobook?.id) {
+        val cur = currentAudiobook
+        if (cur == null) {
+            ""
+        } else {
+            val grp = groupedBooks.find { it.key == cur.effectiveBookKey() }
+            if (grp != null && grp.chapters.size > 1) {
+                val idx = grp.chapters.indexOfFirst { it.id == cur.id }
+                val partTxt = if (idx >= 0) "Díl ${idx + 1} z ${grp.chapters.size}" else "${grp.chapters.size} dílů"
+                if (cur.groupTitle.isNotBlank()) "${cur.groupTitle} • $partTxt" else partTxt
+            } else {
+                cur.groupTitle
+            }
+        }
     }
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -603,6 +622,10 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                             onSearchQueryChange = { bookSearchQuery = it },
                             onSelectAudiobook = { chosen ->
                                 RadioController.selectAndPlayAudiobook(chosen)
+                                scope.launch { drawerState.close() }
+                            },
+                            onRestartBook = { grpKey ->
+                                RadioController.restartAudiobookGroup(grpKey)
                                 scope.launch { drawerState.close() }
                             },
                             modifier = Modifier.weight(1f)
@@ -845,83 +868,168 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                GlassCardBox(
-                    modifier = Modifier.clickable {
-                        showAudiobooksInDrawer = isBookMode
-                        scope.launch { drawerState.open() }
-                    },
-                    borderColor = palette.goldAccent.copy(alpha = 0.5f),
-                    backgroundColor = palette.cardBg
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    GlassCardBox(
+                        modifier = Modifier.clickable {
+                            showAudiobooksInDrawer = isBookMode
+                            scope.launch { drawerState.open() }
+                        },
+                        borderColor = palette.goldAccent.copy(alpha = 0.5f),
+                        backgroundColor = palette.cardBg
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "☰",
+                                color = palette.goldAccent,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (isBookMode) "Audioknihy" else "Stanice",
+                                color = palette.primaryText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "RÁDIO PM",
+                        color = palette.goldAccent,
+                        fontSize = headerTitleSizeSp.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Visible,
+                        textAlign = TextAlign.Center,
+                        onTextLayout = { layoutResult ->
+                            if (layoutResult.hasVisualOverflow && headerTitleSizeSp > 11f) {
+                                headerTitleSizeSp -= 0.5f
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp)
+                    )
+
+                    GlassCardBox(
+                        modifier = Modifier.clickable {
+                            if (isBookMode) {
+                                showAudiobooksInDrawer = true
+                                scope.launch { drawerState.open() }
+                            } else if (currentStation.variants.size > 1) {
+                                stationForQualityDialog = currentStation
+                            } else {
+                                RadioController.refreshOnlineStations()
+                            }
+                        },
+                        borderColor = palette.cyanAccent.copy(alpha = 0.45f),
+                        backgroundColor = palette.cardBg
                     ) {
                         Text(
-                            text = "☰",
-                            color = palette.goldAccent,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = if (isBookMode) "Audioknihy" else "Stanice",
-                            color = palette.primaryText,
+                            text = rightBadgeText,
+                            color = palette.cyanAccent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
-                            softWrap = false
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
                         )
                     }
                 }
 
-                Text(
-                    text = "RÁDIO PM",
-                    color = palette.goldAccent,
-                    fontSize = headerTitleSizeSp.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Visible,
-                    textAlign = TextAlign.Center,
-                    onTextLayout = { layoutResult ->
-                        if (layoutResult.hasVisualOverflow && headerTitleSizeSp > 11f) {
-                            headerTitleSizeSp -= 0.5f
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 4.dp)
-                )
-
-                GlassCardBox(
-                    modifier = Modifier.clickable {
-                        if (isBookMode) {
-                            showAudiobooksInDrawer = true
-                            scope.launch { drawerState.open() }
-                        } else if (currentStation.variants.size > 1) {
-                            stationForQualityDialog = currentStation
-                        } else {
-                            RadioController.refreshOnlineStations()
-                        }
-                    },
-                    borderColor = palette.cyanAccent.copy(alpha = 0.45f),
-                    backgroundColor = palette.cardBg
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = rightBadgeText,
-                        color = palette.cyanAccent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (!isBookMode) palette.activeCardBg else palette.cardBg)
+                            .border(
+                                width = if (!isBookMode) 1.5.dp else 1.dp,
+                                color = if (!isBookMode) palette.goldAccent else palette.cardBorder,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .clickable {
+                                if (isBookMode) {
+                                    RadioController.switchToRadioMode(isPlaying)
+                                } else {
+                                    showAudiobooksInDrawer = false
+                                    scope.launch { drawerState.open() }
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "📻 Živé rádio",
+                            color = if (!isBookMode) palette.goldAccent else palette.secondaryText,
+                            fontSize = 12.sp,
+                            fontWeight = if (!isBookMode) FontWeight.ExtraBold else FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    val bookTabLabel = remember(audiobooks.size, resumeCandidate) {
+                        when {
+                            audiobooks.isEmpty() -> "📚 Audioknihy (+)"
+                            resumeCandidate != null && resumeCandidate.positionMs > 0L -> {
+                                "📚 ${resumeCandidate.effectiveBookTitle()} (${formatAudioDuration(resumeCandidate.positionMs)})"
+                            }
+                            resumeCandidate != null -> "📚 ${resumeCandidate.effectiveBookTitle()}"
+                            else -> "📚 Audioknihy ($booksCount)"
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1.25f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isBookMode) palette.activeCardBg else palette.cardBg)
+                            .border(
+                                width = if (isBookMode) 1.5.dp else 1.dp,
+                                color = if (isBookMode) palette.goldAccent else palette.cardBorder,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .clickable {
+                                if (audiobooks.isEmpty()) {
+                                    showAudiobooksInDrawer = true
+                                    scope.launch { drawerState.open() }
+                                } else if (!isBookMode) {
+                                    RadioController.switchToAudiobookMode(isPlaying)
+                                } else {
+                                    showAudiobooksInDrawer = true
+                                    scope.launch { drawerState.open() }
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = bookTabLabel,
+                            color = if (isBookMode) palette.goldAccent else palette.secondaryText,
+                            fontSize = 12.sp,
+                            fontWeight = if (isBookMode) FontWeight.ExtraBold else FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
@@ -980,9 +1088,9 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                                     .fillMaxWidth()
                                     .basicMarquee(iterations = Int.MAX_VALUE)
                             )
-                            if (isBookMode && !currentAudiobook?.groupTitle.isNullOrBlank()) {
+                            if (isBookMode && currentBookProgressLabel.isNotBlank()) {
                                 Text(
-                                    text = currentAudiobook?.groupTitle.orEmpty(),
+                                    text = currentBookProgressLabel,
                                     color = palette.secondaryText,
                                     fontSize = 11.sp,
                                     maxLines = 1,
@@ -1110,7 +1218,13 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
             val mainBtnColor by animateColorAsState(if (isPlaying) StopRed else PlayGreen)
             val mainBtnText = when {
                 isBookMode && isPlaying -> "⏸ POZASTAVIT KNIHU"
-                isBookMode && !isPlaying -> "▶ SPUSTIT KNIHU"
+                isBookMode && !isPlaying -> {
+                    if (audiobookPositionMs > 0L) {
+                        "▶ POKRAČOVAT (${formatAudioDuration(audiobookPositionMs)})"
+                    } else {
+                        "▶ SPUSTIT KNIHU"
+                    }
+                }
                 isPlaying -> "■ VYPNOUT RÁDIO"
                 else -> "▶ SPUSTIT RÁDIO"
             }
@@ -1175,36 +1289,38 @@ private fun PhoneRadioScreen(palette: LiquidThemePalette) {
                         }
                     }
 
-                    GlassCardBox(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { RadioController.toggleOneShotPreAlarm() },
-                        borderColor = if (isPreAlarmEnabled) palette.cyanAccent else palette.cardBorder,
-                        backgroundColor = palette.cardBg
-                    ) {
-                        Column(
+                    if (RadioController.isPreAlarmSupported) {
+                        GlassCardBox(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 10.dp, horizontal = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
+                                .weight(1f)
+                                .clickable { RadioController.toggleOneShotPreAlarm() },
+                            borderColor = if (isPreAlarmEnabled) palette.cyanAccent else palette.cardBorder,
+                            backgroundColor = palette.cardBg
                         ) {
-                            Text(
-                                text = "PŘEDBUZENÍ (-30 MIN)",
-                                color = palette.secondaryText,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = preAlarmLabel,
-                                color = if (isPreAlarmEnabled) palette.cyanAccent else palette.primaryText,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp, horizontal = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = "PŘEDBUZENÍ (-30 MIN)",
+                                    color = palette.secondaryText,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = preAlarmLabel,
+                                    color = if (isPreAlarmEnabled) palette.cyanAccent else palette.primaryText,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }

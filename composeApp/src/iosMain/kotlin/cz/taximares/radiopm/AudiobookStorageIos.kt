@@ -69,6 +69,15 @@ internal object AudiobookStorageIos {
         '\u00B0', '\u00A8', '\u02D9', '\u0171', '\u0158', '\u0159', '\u25A0', '\u00A0'
     )
 
+    private fun stableHash64Hex(input: String): String {
+        var h = -3750763034362895579L
+        for (ch in input) {
+            h = h xor ch.code.toLong()
+            h *= 1099511628211L
+        }
+        return h.toULong().toString(16)
+    }
+
     private fun topViewController(): UIViewController? {
         val app = UIApplication.sharedApplication
         val window = app.keyWindow ?: (app.windows.firstOrNull() as? UIWindow)
@@ -96,8 +105,14 @@ internal object AudiobookStorageIos {
         return dir
     }
 
+    private fun zipCacheDir(): String {
+        val dir = "${NSTemporaryDirectory()}audiobook_zip_cache"
+        NSFileManager.defaultManager.createDirectoryAtPath(dir, true, null, null)
+        return dir
+    }
+
     private fun coverCacheFilePath(coverKey: String): String {
-        return "${ensureCoversDir()}/cov_${coverKey.hashCode().toUInt()}.img"
+        return "${ensureCoversDir()}/cov_${stableHash64Hex(coverKey)}.img"
     }
 
     private fun saveCoverToCache(coverKey: String, bytes: ByteArray) {
@@ -109,12 +124,72 @@ internal object AudiobookStorageIos {
         }
     }
 
+    fun cleanupUnreferencedStorageFiles(remainingItems: List<AudiobookItem>) {
+        val fm = NSFileManager.defaultManager
+        val activeSourcePaths = remainingItems.map { it.sourceUri }.filter { it.isNotBlank() }.toSet()
+        val storeDir = ensureAudiobooksDir()
+        val storeFiles = fm.contentsOfDirectoryAtPath(storeDir, error = null)
+        if (storeFiles != null) {
+            for (entry in storeFiles) {
+                val name = entry as? String ?: continue
+                if (name.isEmpty() || name.startsWith(".")) continue
+                val fullPath = "$storeDir/$name"
+                if (!activeSourcePaths.contains(fullPath)) {
+                    fm.removeItemAtPath(fullPath, error = null)
+                }
+            }
+        }
+        if (remainingItems.none { it.zipEntryPath.isNotEmpty() }) {
+            clearZipCache()
+        }
+        val activeCoverPaths = remainingItems
+            .map { it.effectiveCoverKey() }
+            .filter { it.isNotBlank() }
+            .flatMap { key ->
+                listOf(
+                    coverCacheFilePath(key),
+                    "${ensureCoversDir()}/cov_${key.hashCode().toUInt()}.img"
+                )
+            }
+            .toSet()
+        val covDir = ensureCoversDir()
+        val covFiles = fm.contentsOfDirectoryAtPath(covDir, error = null)
+        if (covFiles != null) {
+            for (entry in covFiles) {
+                val name = entry as? String ?: continue
+                if (name.isEmpty() || name.startsWith(".")) continue
+                val fullPath = "$covDir/$name"
+                if (!activeCoverPaths.contains(fullPath)) {
+                    fm.removeItemAtPath(fullPath, error = null)
+                }
+            }
+        }
+    }
+
+    fun clearZipCache() {
+        val fm = NSFileManager.defaultManager
+        val dir = zipCacheDir()
+        val files = fm.contentsOfDirectoryAtPath(dir, error = null) ?: return
+        for (entry in files) {
+            val name = entry as? String ?: continue
+            if (name.isNotEmpty()) {
+                fm.removeItemAtPath("$dir/$name", error = null)
+            }
+        }
+    }
+
     fun loadOrExtractCoverBytes(item: AudiobookItem): ByteArray? {
         val key = item.effectiveCoverKey()
+        if (key.isBlank()) return null
         val cachedPath = coverCacheFilePath(key)
         if (NSFileManager.defaultManager.fileExistsAtPath(cachedPath)) {
             val existing = loadFileBytes(cachedPath)
             if (existing != null && existing.isNotEmpty()) return existing
+        }
+        val legacyPath = "${ensureCoversDir()}/cov_${key.hashCode().toUInt()}.img"
+        if (NSFileManager.defaultManager.fileExistsAtPath(legacyPath)) {
+            val legacy = loadFileBytes(legacyPath)
+            if (legacy != null && legacy.isNotEmpty()) return legacy
         }
         val extracted = if (item.zipEntryPath.isNotEmpty()) {
             extractZipImageOrFirstAudioCover(item)
@@ -243,7 +318,7 @@ internal object AudiobookStorageIos {
         for ((url, presetGroup) in entries) {
             val origName = url.lastPathComponent ?: continue
             val safeFileName = origName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val destPath = "$storeDir/${(origName + presetGroup).hashCode().toUInt()}_$safeFileName"
+            val destPath = "$storeDir/${stableHash64Hex("$origName::$presetGroup")}_$safeFileName"
             if (!fm.fileExistsAtPath(destPath)) {
                 val srcPath = url.path
                 if (srcPath != null) fm.copyItemAtPath(srcPath, toPath = destPath, error = null)
@@ -252,11 +327,11 @@ internal object AudiobookStorageIos {
 
             if (origName.endsWith(".zip", ignoreCase = true)) {
                 val zipGroup = origName.substringBeforeLast('.')
-                results.addAll(scanZipArchive(destPath, zipGroup))
+                results.addAll(scanZipArchiveFromFile(destPath, zipGroup))
             } else if (isSupportedAudioFileName(origName)) {
                 val ext = origName.substringAfterLast('.', "mp3").lowercase()
                 val title = origName.substringBeforeLast('.').replace('_', ' ').trim()
-                val itemId = "ios_file_${destPath.hashCode()}"
+                val itemId = "ios_file_${stableHash64Hex(destPath)}"
                 val (albumTag, coverBytes) = extractAudioMetaAndCover(destPath)
                 val finalGroup = presetGroup.ifBlank { albumTag }
                 val covKey = if (finalGroup.isNotBlank()) "book_${finalGroup.trim().lowercase()}" else "single_$itemId"
@@ -500,41 +575,75 @@ internal object AudiobookStorageIos {
     private fun loadFileBytes(path: String): ByteArray? {
         val data = NSData.dataWithContentsOfFile(path) ?: return null
         val len = data.length.toInt()
-        if (len <= 0) return null
+        if (len <= 0 || len > 32 * 1024 * 1024) return null
         val bytes = ByteArray(len)
         bytes.usePinned { pinned -> memcpy(pinned.addressOf(0), data.bytes, data.length) }
         return bytes
     }
 
-    private fun scanZipArchive(zipPath: String, zipTitle: String): List<AudiobookItem> {
-        val bytes = loadFileBytes(zipPath) ?: return emptyList()
-        var eocdOffset = -1
-        val minSearch = (bytes.size - 65557).coerceAtLeast(0)
-        for (i in (bytes.size - 22) downTo minSearch) {
-            if (bytes[i] == 0x50.toByte() && bytes[i + 1] == 0x4B.toByte() &&
-                bytes[i + 2] == 0x05.toByte() && bytes[i + 3] == 0x06.toByte()
-            ) {
-                eocdOffset = i
-                break
+    private class ZipCentralDirectoryInfo(
+        val totalEntries: Int,
+        val cdBytes: ByteArray
+    )
+
+    private fun readZipCentralDirectory(zipPath: String): ZipCentralDirectoryInfo? {
+        val fp = fopen(zipPath, "rb") ?: return null
+        try {
+            if (fseeko(fp, 0L, SEEK_END) != 0) return null
+            val fileLen = ftello(fp)
+            if (fileLen < 22L) return null
+
+            fun readRange(offset: Long, count: Int): ByteArray? {
+                if (offset < 0L || count <= 0 || offset + count > fileLen) return null
+                if (fseeko(fp, offset, SEEK_SET) != 0) return null
+                val buf = ByteArray(count)
+                val got = buf.usePinned { p -> fread(p.addressOf(0), 1uL, count.toULong(), fp).toInt() }
+                return if (got == count) buf else null
             }
+
+            val tailLen = minOf(fileLen, 65557L).toInt()
+            val tailStart = fileLen - tailLen
+            val tail = readRange(tailStart, tailLen) ?: return null
+            var eocdInTail = -1
+            for (i in (tail.size - 22) downTo 0) {
+                if (tail[i] == 0x50.toByte() && tail[i + 1] == 0x4B.toByte() &&
+                    tail[i + 2] == 0x05.toByte() && tail[i + 3] == 0x06.toByte()
+                ) {
+                    eocdInTail = i
+                    break
+                }
+            }
+            if (eocdInTail < 0) return null
+            val totalEntries = readLe16(tail, eocdInTail + 10)
+            val cdSize = readLe32(tail, eocdInTail + 12)
+            val cdOffset = readLe32(tail, eocdInTail + 16)
+            if (cdSize <= 0L || cdSize > 32L * 1024L * 1024L || cdOffset + cdSize > fileLen) return null
+            val cdBytes = readRange(cdOffset, cdSize.toInt()) ?: return null
+            return ZipCentralDirectoryInfo(totalEntries, cdBytes)
+        } finally {
+            fclose(fp)
         }
-        if (eocdOffset < 0) return emptyList()
-        val totalEntries = readLe16(bytes, eocdOffset + 10)
-        var cdPos = readLe32(bytes, eocdOffset + 16).toInt()
+    }
+
+    private fun scanZipArchiveFromFile(zipPath: String, zipTitle: String): List<AudiobookItem> {
+        val cdInfo = readZipCentralDirectory(zipPath) ?: return emptyList()
+        val cd = cdInfo.cdBytes
+        var cdPos = 0
         val found = mutableListOf<AudiobookItem>()
         val covKey = "book_${zipTitle.trim().lowercase()}"
         var bestImageEntry: String? = null
 
-        for (idx in 0 until totalEntries) {
-            if (cdPos + 46 > bytes.size || readLe32(bytes, cdPos) != 0x02014B50L) break
-            val flags = readLe16(bytes, cdPos + 8)
-            val nameLen = readLe16(bytes, cdPos + 28)
-            val extraLen = readLe16(bytes, cdPos + 30)
-            val commentLen = readLe16(bytes, cdPos + 32)
-            if (cdPos + 46 + nameLen > bytes.size) break
+        for (idx in 0 until cdInfo.totalEntries) {
+            if (cdPos + 46 > cd.size || readLe32(cd, cdPos) != 0x02014B50L) break
+            val flags = readLe16(cd, cdPos + 8)
+            val nameLen = readLe16(cd, cdPos + 28)
+            val extraLen = readLe16(cd, cdPos + 30)
+            val commentLen = readLe16(cd, cdPos + 32)
+            if (cdPos + 46 + nameLen > cd.size) break
 
             val isEncrypted = (flags and 0x01) != 0
-            val entryName = decodeZipFileName(bytes.copyOfRange(cdPos + 46, cdPos + 46 + nameLen), (flags and 0x800) != 0)
+            val entryName = decodeZipFileName(cd.copyOfRange(cdPos + 46, cdPos + 46 + nameLen), (flags and 0x800) != 0)
+                .replace('\\', '/')
             if (!isEncrypted && !entryName.endsWith("/") && !entryName.contains("__MACOSX")) {
                 if (isSupportedAudioFileName(entryName)) {
                     val cleanLeaf = entryName.substringAfterLast('/').substringBeforeLast('.').replace('_', ' ').trim()
@@ -547,7 +656,7 @@ internal object AudiobookStorageIos {
                     }
                     found.add(
                         AudiobookItem(
-                            id = "ios_zip_${(zipPath + "::" + entryName).hashCode()}",
+                            id = "ios_zip_${stableHash64Hex("$zipPath::$entryName")}",
                             title = chTitle.ifEmpty { entryName },
                             groupTitle = zipTitle,
                             sourceUri = zipPath,
@@ -566,7 +675,7 @@ internal object AudiobookStorageIos {
             cdPos += 46 + nameLen + extraLen + commentLen
         }
         if (bestImageEntry != null) {
-            extractZipEntryRawBytes(bytes, bestImageEntry)?.let { saveCoverToCache(covKey, it) }
+            extractZipEntryRawBytesFromFile(zipPath, bestImageEntry)?.let { saveCoverToCache(covKey, it) }
         }
         return found.sortedWith { a, b -> naturalCompareStrings(a.zipEntryPath, b.zipEntryPath) }
     }
@@ -576,41 +685,50 @@ internal object AudiobookStorageIos {
         return extractAudioMetaAndCover(playable).second
     }
 
-    private fun extractZipEntryRawBytes(zipBytes: ByteArray, targetEntry: String): ByteArray? {
-        var eocdOffset = -1
-        val minSearch = (zipBytes.size - 65557).coerceAtLeast(0)
-        for (i in (zipBytes.size - 22) downTo minSearch) {
-            if (zipBytes[i] == 0x50.toByte() && zipBytes[i + 1] == 0x4B.toByte() &&
-                zipBytes[i + 2] == 0x05.toByte() && zipBytes[i + 3] == 0x06.toByte()
-            ) {
-                eocdOffset = i
-                break
-            }
-        }
-        if (eocdOffset < 0) return null
-        val totalEntries = readLe16(zipBytes, eocdOffset + 10)
-        var cdPos = readLe32(zipBytes, eocdOffset + 16).toInt()
-        for (idx in 0 until totalEntries) {
-            if (cdPos + 46 > zipBytes.size || readLe32(zipBytes, cdPos) != 0x02014B50L) break
-            val flags = readLe16(zipBytes, cdPos + 8)
-            val method = readLe16(zipBytes, cdPos + 10)
-            val compSize = readLe32(zipBytes, cdPos + 20).toInt()
-            val uncompSize = readLe32(zipBytes, cdPos + 24).toInt()
-            val nameLen = readLe16(zipBytes, cdPos + 28)
-            val extraLen = readLe16(zipBytes, cdPos + 30)
-            val commentLen = readLe16(zipBytes, cdPos + 32)
-            val localOff = readLe32(zipBytes, cdPos + 42).toInt()
-            val entryName = decodeZipFileName(zipBytes.copyOfRange(cdPos + 46, cdPos + 46 + nameLen), (flags and 0x800) != 0)
-            if (entryName == targetEntry && localOff + 30 <= zipBytes.size) {
-                val lNameLen = readLe16(zipBytes, localOff + 26)
-                val lExtraLen = readLe16(zipBytes, localOff + 28)
-                val dataStart = localOff + 30 + lNameLen + lExtraLen
-                if (dataStart + compSize > zipBytes.size) return null
-                val rawSlice = zipBytes.copyOfRange(dataStart, dataStart + compSize)
-                return when (method) {
-                    0 -> rawSlice
-                    8 -> inflateRawDeflate(rawSlice, uncompSize)
-                    else -> null
+    private fun extractZipEntryRawBytesFromFile(zipPath: String, targetEntry: String): ByteArray? {
+        val cdInfo = readZipCentralDirectory(zipPath) ?: return null
+        val cd = cdInfo.cdBytes
+        var cdPos = 0
+        for (idx in 0 until cdInfo.totalEntries) {
+            if (cdPos + 46 > cd.size || readLe32(cd, cdPos) != 0x02014B50L) break
+            val flags = readLe16(cd, cdPos + 8)
+            val method = readLe16(cd, cdPos + 10)
+            val compSize = readLe32(cd, cdPos + 20)
+            val uncompSize = readLe32(cd, cdPos + 24)
+            val nameLen = readLe16(cd, cdPos + 28)
+            val extraLen = readLe16(cd, cdPos + 30)
+            val commentLen = readLe16(cd, cdPos + 32)
+            val localOff = readLe32(cd, cdPos + 42)
+            if (cdPos + 46 + nameLen > cd.size) break
+            val entryName = decodeZipFileName(cd.copyOfRange(cdPos + 46, cdPos + 46 + nameLen), (flags and 0x800) != 0)
+                .replace('\\', '/')
+            if (entryName == targetEntry) {
+                if (compSize < 0L || compSize > 512L * 1024L * 1024L || uncompSize > 768L * 1024L * 1024L) return null
+                val fp = fopen(zipPath, "rb") ?: return null
+                try {
+                    if (fseeko(fp, 0L, SEEK_END) != 0) return null
+                    val fileLen = ftello(fp)
+                    if (localOff + 30L > fileLen) return null
+                    if (fseeko(fp, localOff, SEEK_SET) != 0) return null
+                    val lHdr = ByteArray(30)
+                    val gotHdr = lHdr.usePinned { p -> fread(p.addressOf(0), 1uL, 30uL, fp).toInt() }
+                    if (gotHdr != 30) return null
+                    val lNameLen = readLe16(lHdr, 26)
+                    val lExtraLen = readLe16(lHdr, 28)
+                    val dataStart = localOff + 30L + lNameLen.toLong() + lExtraLen.toLong()
+                    if (dataStart + compSize > fileLen) return null
+                    if (compSize == 0L) return ByteArray(0)
+                    if (fseeko(fp, dataStart, SEEK_SET) != 0) return null
+                    val rawSlice = ByteArray(compSize.toInt())
+                    val gotData = rawSlice.usePinned { p -> fread(p.addressOf(0), 1uL, compSize.toULong(), fp).toLong() }
+                    if (gotData != compSize) return null
+                    return when (method) {
+                        0 -> rawSlice
+                        8 -> inflateRawDeflate(rawSlice, uncompSize.toInt())
+                        else -> null
+                    }
+                } finally {
+                    fclose(fp)
                 }
             }
             cdPos += 46 + nameLen + extraLen + commentLen
@@ -619,22 +737,33 @@ internal object AudiobookStorageIos {
     }
 
     fun resolvePlayablePath(item: AudiobookItem): String? {
-        if (item.zipEntryPath.isEmpty()) {
-            return if (NSFileManager.defaultManager.fileExistsAtPath(item.sourceUri)) item.sourceUri else null
-        }
-        val cacheDir = "${NSTemporaryDirectory()}audiobook_zip_cache"
         val fm = NSFileManager.defaultManager
-        fm.createDirectoryAtPath(cacheDir, true, null, null)
-        val outPath = "$cacheDir/chapter_${item.id.hashCode().toUInt()}.${item.extension.ifEmpty { "mp3" }}"
+        if (item.zipEntryPath.isEmpty()) {
+            return if (fm.fileExistsAtPath(item.sourceUri)) item.sourceUri else null
+        }
+        val cacheDir = zipCacheDir()
+        val outName = "chapter_${stableHash64Hex(item.id)}.${item.extension.ifEmpty { "mp3" }}"
+        val outPath = "$cacheDir/$outName"
         if (fm.fileExistsAtPath(outPath)) return outPath
 
-        val bytes = loadFileBytes(item.sourceUri) ?: return null
-        val extracted = extractZipEntryRawBytes(bytes, item.zipEntryPath) ?: return null
+        // Uklidit předchozí rozbalené kapitoly z dočasné složky
+        val oldFiles = fm.contentsOfDirectoryAtPath(cacheDir, error = null)
+        if (oldFiles != null) {
+            for (entry in oldFiles) {
+                val oldName = entry as? String ?: continue
+                if (oldName.isNotEmpty() && oldName != outName) {
+                    fm.removeItemAtPath("$cacheDir/$oldName", error = null)
+                }
+            }
+        }
+
+        val extracted = extractZipEntryRawBytesFromFile(item.sourceUri, item.zipEntryPath.replace('\\', '/')) ?: return null
+        if (extracted.isEmpty()) return null
         extracted.usePinned { pinned ->
             val nsData = NSData.create(bytes = pinned.addressOf(0), length = extracted.size.toULong())
             nsData.writeToFile(outPath, atomically = true)
         }
-        return outPath
+        return if (fm.fileExistsAtPath(outPath)) outPath else null
     }
 
     private fun inflateRawDeflate(compressed: ByteArray, expectedSize: Int): ByteArray? {

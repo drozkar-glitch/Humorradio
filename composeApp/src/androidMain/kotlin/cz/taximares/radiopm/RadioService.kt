@@ -159,6 +159,12 @@ class RadioService : Service() {
     override fun onCreate() {
         super.onCreate()
         RadioController.init(applicationContext)
+        val fallbackSt = RadioController.currentStation.value
+        if (currentPrimaryUrl.isEmpty()) {
+            currentStationName = fallbackSt.name
+            currentPrimaryUrl = fallbackSt.streamUrl
+            currentBackupUrl = fallbackSt.backupUrl
+        }
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         registerAudioModeListener()
         createNotificationChannel()
@@ -257,10 +263,14 @@ class RadioService : Service() {
         if (!isAudiobookMode) return
         val exo = player ?: return
         val book = currentAudiobookItem ?: return
+        if (exo.playbackState == Player.STATE_IDLE || exo.mediaItemCount == 0) return
         val rawPos = exo.currentPosition
         if (rawPos < 0L) return
-        val newPos = (rawPos - rewindMs).coerceAtLeast(0L)
         val dur = if (exo.duration > 0L && exo.duration != C.TIME_UNSET) exo.duration else book.durationMs
+        if (rawPos == 0L && book.positionMs > 4_000L && exo.playbackState != Player.STATE_READY) {
+            return
+        }
+        val newPos = (rawPos - rewindMs).coerceAtLeast(0L)
         val updated = book.copy(positionMs = newPos, durationMs = dur)
         currentAudiobookItem = updated
         RadioController.onAudiobookProgressFromService(updated.id, newPos, dur, forcePersist)
@@ -356,7 +366,7 @@ class RadioService : Service() {
                 startAudiobookInternal(book)
             }
         } else {
-            val urlToResume = activeUrl.ifBlank { currentPrimaryUrl }
+            val urlToResume = activeUrl.ifBlank { currentPrimaryUrl }.ifBlank { RadioController.currentStation.value.streamUrl }
             if (urlToResume.isNotEmpty()) playUrl(urlToResume, fadeIn = false)
         }
     }
@@ -420,7 +430,7 @@ class RadioService : Service() {
         session.setCallback(object : MediaSession.Callback() {
             override fun onPlay() {
                 if (isAudiobookMode) {
-                    val book = currentAudiobookItem
+                    val book = currentAudiobookItem ?: RadioController.currentAudiobook.value
                     if (book != null) {
                         userRequestedStop = false
                         pausedByCall = false
@@ -429,6 +439,12 @@ class RadioService : Service() {
                         startAudiobookInternal(book)
                         return
                     }
+                }
+                val fallbackSt = RadioController.currentStation.value
+                if (currentPrimaryUrl.isEmpty()) {
+                    currentStationName = fallbackSt.name
+                    currentPrimaryUrl = fallbackSt.streamUrl
+                    currentBackupUrl = fallbackSt.backupUrl
                 }
                 if (currentPrimaryUrl.isNotEmpty()) {
                     userRequestedStop = false
@@ -811,9 +827,13 @@ class RadioService : Service() {
                 currentAudiobookItem = null
                 activeAudiobookPlayableUri = null
                 val fadeIn = intent.action == ACTION_PLAY_FADE_IN
-                currentStationName = intent.getStringExtra(EXTRA_STATION_NAME) ?: currentStationName
-                currentPrimaryUrl = intent.getStringExtra(EXTRA_STREAM_URL) ?: currentPrimaryUrl
-                currentBackupUrl = intent.getStringExtra(EXTRA_BACKUP_URL) ?: ""
+                val fallbackSt = RadioController.currentStation.value
+                currentStationName = intent.getStringExtra(EXTRA_STATION_NAME)?.takeIf { it.isNotBlank() }
+                    ?: currentStationName.ifBlank { fallbackSt.name }
+                currentPrimaryUrl = intent.getStringExtra(EXTRA_STREAM_URL)?.takeIf { it.isNotBlank() }
+                    ?: currentPrimaryUrl.ifBlank { fallbackSt.streamUrl }
+                currentBackupUrl = intent.getStringExtra(EXTRA_BACKUP_URL)
+                    ?: currentBackupUrl.ifBlank { fallbackSt.backupUrl }
                 triedBackup = false
                 userRequestedStop = false
                 pausedByCall = false
@@ -918,8 +938,10 @@ class RadioService : Service() {
         player?.playWhenReady = false
         player?.pause()
         abandonAudioFocusSafely()
-        val title = currentAudiobookItem?.title ?: currentStationName
-        RadioController.updateState(false, "Pozastaveno: $title")
+        val cur = currentAudiobookItem
+        val posLabel = if (cur != null && cur.positionMs > 0L) " (${formatAudioDuration(cur.positionMs)})" else ""
+        val title = cur?.title ?: currentStationName
+        RadioController.updateState(false, "Pozastaveno$posLabel: $title")
         updateMediaSessionAndNotification(false)
         releaseLocks()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -1116,10 +1138,13 @@ class RadioService : Service() {
 
     private fun startForegroundWithMediaNotification(playing: Boolean) {
         val notif = buildMediaNotification(playing)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else {
-            startForeground(NOTIFICATION_ID, notif)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -1140,7 +1165,7 @@ class RadioService : Service() {
                     action = ACTION_PAUSE_AUDIOBOOK
                 } else {
                     action = ACTION_PLAY_AUDIOBOOK
-                    val b = currentAudiobookItem
+                    val b = currentAudiobookItem ?: RadioController.currentAudiobook.value
                     if (b != null) {
                         putExtra(EXTRA_AUDIOBOOK_ID, b.id)
                         putExtra(EXTRA_AUDIOBOOK_TITLE, b.title)
@@ -1148,12 +1173,20 @@ class RadioService : Service() {
                         putExtra(EXTRA_AUDIOBOOK_URI, b.sourceUri)
                         putExtra(EXTRA_AUDIOBOOK_ZIP_ENTRY, b.zipEntryPath)
                         putExtra(EXTRA_AUDIOBOOK_EXT, b.extension)
-                        putExtra(EXTRA_AUDIOBOOK_START_POS, b.positionMs)
+                        putExtra(EXTRA_AUDIOBOOK_START_POS, computeSmartResumePositionMs(b.positionMs, b.durationMs))
                         putExtra(EXTRA_AUDIOBOOK_COVER_KEY, b.effectiveCoverKey())
                     }
                 }
             } else {
-                action = if (playing) ACTION_STOP else ACTION_PLAY
+                if (playing) {
+                    action = ACTION_STOP
+                } else {
+                    action = ACTION_PLAY
+                    val fallbackSt = RadioController.currentStation.value
+                    putExtra(EXTRA_STATION_NAME, currentStationName.ifBlank { fallbackSt.name })
+                    putExtra(EXTRA_STREAM_URL, currentPrimaryUrl.ifBlank { fallbackSt.streamUrl })
+                    putExtra(EXTRA_BACKUP_URL, currentBackupUrl.ifBlank { fallbackSt.backupUrl })
+                }
             }
         }
         val playStopPi = PendingIntent.getService(
@@ -1289,6 +1322,17 @@ class RadioService : Service() {
             if (wifiLock?.isHeld == true) wifiLock?.release()
         } catch (_: Exception) {
         }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (isAudiobookMode) {
+            flushAudiobookProgress(forcePersist = true)
+        }
+        RadioController.onAppBackgrounded()
+        if (player?.isPlaying != true && !pausedByCall && !pausedByFocusLoss) {
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {

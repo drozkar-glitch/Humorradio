@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.OutlinedTextField
@@ -277,6 +278,7 @@ internal fun ColumnAudiobookCatalog(
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     onSelectAudiobook: (AudiobookItem) -> Unit,
+    onRestartBook: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val greenPlayed = Color(0xFF00C853)
@@ -296,6 +298,10 @@ internal fun ColumnAudiobookCatalog(
         if (openedBookKey != null && activeOpenedBook == null) {
             openedBookKey = null
         }
+    }
+
+    val bestResumeBook = remember(allBooks) {
+        allBooks.firstOrNull { !it.isAllPlayed && (it.hasProgress || it.lastPlayedAtMs > 0L) }
     }
 
     val playedTotalCount = remember(audiobooks) { audiobooks.count { it.isPlayed } }
@@ -365,11 +371,88 @@ internal fun ColumnAudiobookCatalog(
             if (isImporting) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "⏳ Načítám knihy a obálky z audiosouborů...",
+                    text = "⏳ Načítám knihy, obálky a historii poslechu...",
                     color = palette.cyanAccent,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold
                 )
+            }
+
+            if (bestResumeBook != null && searchQuery.isBlank()) {
+                val resCh = bestResumeBook.resumeChapter
+                val chIdx = bestResumeBook.chapters.indexOfFirst { it.id == resCh.id }
+                val partInfo = if (bestResumeBook.chapters.size > 1 && chIdx >= 0) {
+                    "Díl ${chIdx + 1}/${bestResumeBook.chapters.size}"
+                } else {
+                    resCh.title
+                }
+                val timeInfo = if (resCh.positionMs > 0L) " • od ${formatAudioDuration(resCh.positionMs)}" else ""
+                Spacer(modifier = Modifier.height(8.dp))
+                GlassCardBox(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectAudiobook(resCh) },
+                    borderColor = palette.goldAccent,
+                    backgroundColor = palette.activeCardBg
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BookCoverIcon(
+                            representativeItem = bestResumeBook.representativeItem,
+                            title = bestResumeBook.title,
+                            coverBytes = audiobookCovers[bestResumeBook.coverKey],
+                            width = 36.dp,
+                            height = 46.dp,
+                            isActive = true,
+                            isPlayed = false
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "POKRAČOVAT V POSLECHU",
+                                color = palette.cyanAccent,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = bestResumeBook.title,
+                                color = palette.goldAccent,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "$partInfo$timeInfo",
+                                color = palette.primaryText,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.goldAccent)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "▶ Hrát",
+                                color = Color(0xFF121212),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
             }
 
             if (playedTotalCount > 0) {
@@ -428,7 +511,7 @@ internal fun ColumnAudiobookCatalog(
                 ) {
                     Text(
                         text = if (allBooks.isEmpty()) {
-                            "Knihovna audioknih je prázdný seznam.\n\nKlepni na „+ Celá složka“ nebo „+ Soubory / ZIP“ – každá složka či ZIP se zobrazí jako vázaná kniha s obálkou přímo z audiosouboru."
+                            "Knihovna audioknih je prázdný seznam.\n\nKlepni na „+ Celá složka“ nebo „+ Soubory / ZIP“ – každá složka či ZIP se zobrazí jako vázaná kniha s obálkou a trvalou pamětí poslechu."
                         } else {
                             "Žádná kniha neodpovídá hledání „$searchQuery“."
                         },
@@ -498,9 +581,16 @@ internal fun ColumnAudiobookCatalog(
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
                                     if (isMultiPart) {
+                                        val resIdx = book.chapters.indexOfFirst { it.id == book.resumeChapter.id }
+                                        val resumeHint = if (resIdx >= 0 && !book.isAllPlayed) {
+                                            val posTxt = if (book.resumeChapter.positionMs > 0L) {
+                                                " (${formatAudioDuration(book.resumeChapter.positionMs)})"
+                                            } else ""
+                                            "díl ${resIdx + 1}/${book.chapters.size}$posTxt"
+                                        } else ""
                                         val statusText = when {
                                             book.isAllPlayed -> "${book.chapters.size} dílů • ✓ Celá přehraná"
-                                            book.hasProgress -> "${book.chapters.size} dílů • Rozposloucháno (${book.playedChaptersCount}/${book.chapters.size})"
+                                            book.hasProgress -> "Na řadě $resumeHint • ✓ ${book.playedChaptersCount}/${book.chapters.size}"
                                             else -> "${book.chapters.size} dílů • Klepni pro výběr dílu"
                                         }
                                         val statusCol = when {
@@ -543,6 +633,25 @@ internal fun ColumnAudiobookCatalog(
                                     }
                                 }
                                 Spacer(modifier = Modifier.width(6.dp))
+                                if (isMultiPart && !book.isAllPlayed && book.hasProgress) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(palette.goldAccent.copy(alpha = 0.22f))
+                                            .border(1.dp, palette.goldAccent, RoundedCornerShape(8.dp))
+                                            .clickable { onSelectAudiobook(book.resumeChapter) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "▶",
+                                            color = palette.goldAccent,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                }
                                 Box(
                                     modifier = Modifier
                                         .size(30.dp)
@@ -582,6 +691,27 @@ internal fun ColumnAudiobookCatalog(
                 }
             }
         } else {
+            val chapters = activeOpenedBook.chapters
+            val chaptersListState = rememberLazyListState()
+            val targetResumeIndex = remember(activeOpenedBook.key, activeOpenedBook.resumeChapter.id, currentAudiobook?.id) {
+                val curIdx = currentAudiobook?.let { cur -> chapters.indexOfFirst { it.id == cur.id } } ?: -1
+                if (curIdx >= 0) curIdx else chapters.indexOfFirst { it.id == activeOpenedBook.resumeChapter.id }
+            }
+
+            LaunchedEffect(activeOpenedBook.key) {
+                if (targetResumeIndex > 1) {
+                    chaptersListState.scrollToItem((targetResumeIndex - 1).coerceAtLeast(0))
+                }
+            }
+
+            val unplayedBeforeTargetCount = remember(chapters, targetResumeIndex) {
+                if (targetResumeIndex > 0) {
+                    chapters.subList(0, targetResumeIndex).count { !it.isPlayed }
+                } else {
+                    0
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -609,11 +739,21 @@ internal fun ColumnAudiobookCatalog(
                         .clip(RoundedCornerShape(10.dp))
                         .background(palette.goldAccent.copy(alpha = 0.22f))
                         .border(1.dp, palette.goldAccent.copy(alpha = 0.70f), RoundedCornerShape(10.dp))
-                        .clickable { onSelectAudiobook(activeOpenedBook.resumeChapter) }
+                        .clickable {
+                            if (activeOpenedBook.isAllPlayed) {
+                                onRestartBook(activeOpenedBook.key)
+                            } else {
+                                onSelectAudiobook(activeOpenedBook.resumeChapter)
+                            }
+                        }
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
                     Text(
-                        text = if (activeOpenedBook.hasProgress && !activeOpenedBook.isAllPlayed) "▶ Pokračovat" else "▶ Přehrát knihu",
+                        text = when {
+                            activeOpenedBook.isAllPlayed -> "↻ Přehrát od 1. dílu"
+                            activeOpenedBook.hasProgress -> "▶ Pokračovat"
+                            else -> "▶ Přehrát knihu"
+                        },
                         color = palette.goldAccent,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
@@ -629,45 +769,73 @@ internal fun ColumnAudiobookCatalog(
                 borderColor = palette.goldAccent.copy(alpha = 0.45f),
                 backgroundColor = palette.cardBg
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(10.dp)
                 ) {
-                    BookCoverIcon(
-                        representativeItem = activeOpenedBook.representativeItem,
-                        title = activeOpenedBook.title,
-                        coverBytes = audiobookCovers[activeOpenedBook.coverKey],
-                        width = 42.dp,
-                        height = 54.dp,
-                        isActive = true,
-                        isPlayed = activeOpenedBook.isAllPlayed
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = activeOpenedBook.title,
-                            color = palette.goldAccent,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            maxLines = 2,
-                            lineHeight = 19.sp,
-                            overflow = TextOverflow.Ellipsis
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BookCoverIcon(
+                            representativeItem = activeOpenedBook.representativeItem,
+                            title = activeOpenedBook.title,
+                            coverBytes = audiobookCovers[activeOpenedBook.coverKey],
+                            width = 42.dp,
+                            height = 54.dp,
+                            isActive = true,
+                            isPlayed = activeOpenedBook.isAllPlayed
                         )
-                        Text(
-                            text = "Přehráno ${activeOpenedBook.playedChaptersCount} z ${activeOpenedBook.chapters.size} dílů",
-                            color = palette.secondaryText,
-                            fontSize = 11.sp
-                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = activeOpenedBook.title,
+                                color = palette.goldAccent,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 2,
+                                lineHeight = 19.sp,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Přehráno ${activeOpenedBook.playedChaptersCount} z ${activeOpenedBook.chapters.size} dílů",
+                                color = palette.secondaryText,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+
+                    if (unplayedBeforeTargetCount > 0 && targetResumeIndex > 0) {
+                        val targetItem = chapters[targetResumeIndex]
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(greenPlayed.copy(alpha = 0.14f))
+                                .border(1.dp, greenPlayed.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                .clickable { RadioController.markPreviousChaptersPlayed(targetItem.id) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "✓ Označit předchozí díly (1–$targetResumeIndex) jako přehrané",
+                                color = greenPlayed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            val chapters = activeOpenedBook.chapters
             LazyColumn(
+                state = chaptersListState,
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(7.dp),
                 contentPadding = PaddingValues(bottom = 20.dp)
@@ -675,12 +843,14 @@ internal fun ColumnAudiobookCatalog(
                 items(chapters.size, key = { chapters[it].id }) { index ->
                     val part = chapters[index]
                     val isCurrentPart = playbackMode == PlaybackMode.AUDIOBOOK && currentAudiobook?.id == part.id
+                    val isResumeTarget = !activeOpenedBook.isAllPlayed && activeOpenedBook.resumeChapter.id == part.id
                     GlassCardBox(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onSelectAudiobook(part) },
                         borderColor = when {
                             isCurrentPart -> palette.goldAccent
+                            isResumeTarget -> palette.cyanAccent.copy(alpha = 0.75f)
                             part.isPlayed -> greenPlayed.copy(alpha = 0.50f)
                             else -> palette.cardBorder
                         },
@@ -699,6 +869,7 @@ internal fun ColumnAudiobookCatalog(
                                     .background(
                                         when {
                                             isCurrentPart -> palette.goldAccent
+                                            isResumeTarget -> palette.cyanAccent.copy(alpha = 0.22f)
                                             part.isPlayed -> greenPlayed.copy(alpha = 0.20f)
                                             else -> palette.rdsBoxBg
                                         }
@@ -707,6 +878,7 @@ internal fun ColumnAudiobookCatalog(
                                         1.dp,
                                         when {
                                             isCurrentPart -> palette.goldAccent
+                                            isResumeTarget -> palette.cyanAccent
                                             part.isPlayed -> greenPlayed
                                             else -> palette.cardBorder
                                         },
@@ -722,6 +894,7 @@ internal fun ColumnAudiobookCatalog(
                                     },
                                     color = when {
                                         isCurrentPart -> Color(0xFF121212)
+                                        isResumeTarget -> palette.cyanAccent
                                         part.isPlayed -> greenPlayed
                                         else -> palette.primaryText
                                     },
@@ -751,13 +924,14 @@ internal fun ColumnAudiobookCatalog(
                                         val d = if (part.durationMs > 0L) " / ${formatAudioDuration(part.durationMs)}" else ""
                                         "▶ Pokračovat od $p$d"
                                     }
+                                    isResumeTarget -> "▶ Další na řadě • ${part.extension.uppercase()}"
                                     else -> "Nepřehráno • ${part.extension.uppercase()}"
                                 }
                                 Text(
                                     text = partState,
                                     color = when {
                                         part.isPlayed -> greenPlayed
-                                        part.positionMs > 0L -> palette.cyanAccent
+                                        part.positionMs > 0L || isResumeTarget -> palette.cyanAccent
                                         else -> palette.secondaryText
                                     },
                                     fontSize = 11.sp,

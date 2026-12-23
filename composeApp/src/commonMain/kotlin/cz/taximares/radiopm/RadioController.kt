@@ -122,6 +122,14 @@ fun stationMatchesGenre(station: RadioStation, filter: RadioGenre): Boolean {
     return false
 }
 
+data class AudiobookHistoryEntry(
+    val signature: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    val isPlayed: Boolean,
+    val lastPlayedAtMs: Long
+)
+
 data class AudiobookItem(
     val id: String,
     val title: String,
@@ -132,7 +140,8 @@ data class AudiobookItem(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val isPlayed: Boolean = false,
-    val coverKey: String = ""
+    val coverKey: String = "",
+    val lastPlayedAtMs: Long = 0L
 )
 
 data class AudiobookGroup(
@@ -144,8 +153,22 @@ data class AudiobookGroup(
     val playedChaptersCount: Int,
     val isAllPlayed: Boolean,
     val hasProgress: Boolean,
-    val resumeChapter: AudiobookItem
+    val resumeChapter: AudiobookItem,
+    val lastPlayedAtMs: Long = 0L
 )
+
+private fun normalizeHistoryToken(raw: String): String {
+    return stripGenreAccents(raw)
+        .replace(Regex("[^a-z0-9]+"), " ")
+        .trim()
+}
+
+fun AudiobookItem.historySignature(): String {
+    val grp = normalizeHistoryToken(groupTitle.ifBlank { "_single_" })
+    val ch = normalizeHistoryToken(title.ifBlank { zipEntryPath.substringAfterLast('/').substringBeforeLast('.') })
+    val ext = extension.trim().lowercase().ifEmpty { "mp3" }
+    return "$grp::$ch::$ext"
+}
 
 fun AudiobookItem.effectiveBookKey(): String {
     val g = groupTitle.trim()
@@ -159,6 +182,26 @@ fun AudiobookItem.effectiveBookTitle(): String {
 
 fun AudiobookItem.effectiveCoverKey(): String {
     return coverKey.ifBlank { effectiveBookKey() }
+}
+
+const val SMART_REWIND_ON_RESUME_MS: Long = 2000L
+const val MAX_STATION_ICON_CACHE_ENTRIES: Int = 250
+
+fun isChapterEffectivelyFinished(positionMs: Long, durationMs: Long): Boolean {
+    if (durationMs <= 0L || positionMs <= 0L) return false
+    val remainingMs = durationMs - positionMs
+    return (durationMs >= 60_000L && remainingMs <= 15_000L) ||
+        (positionMs.toDouble() / durationMs.toDouble() >= 0.97)
+}
+
+fun computeSmartResumePositionMs(savedPositionMs: Long, durationMs: Long): Long {
+    if (savedPositionMs <= 0L) return 0L
+    if (durationMs > 0L && isChapterEffectivelyFinished(savedPositionMs, durationMs)) return 0L
+    return if (savedPositionMs > 4_000L) {
+        (savedPositionMs - SMART_REWIND_ON_RESUME_MS).coerceAtLeast(0L)
+    } else {
+        savedPositionMs
+    }
 }
 
 fun groupAudiobooksIntoBooks(
@@ -183,10 +226,38 @@ fun groupAudiobooksIntoBooks(
         val first = chapters.first()
         val playedCount = chapters.count { it.isPlayed }
         val allPlayed = playedCount == chapters.size
-        val activeMatch = currentAudiobookId?.let { cid -> chapters.find { it.id == cid } }
-        val inProgressMatch = chapters.firstOrNull { !it.isPlayed && it.positionMs > 0L }
-        val firstUnplayed = chapters.firstOrNull { !it.isPlayed }
-        val resume = activeMatch ?: inProgressMatch ?: firstUnplayed ?: first
+        val groupLastPlayedAt = chapters.maxOfOrNull { it.lastPlayedAtMs } ?: 0L
+
+        val resume: AudiobookItem = if (allPlayed) {
+            first
+        } else {
+            val activeUnplayed = currentAudiobookId?.let { cid ->
+                chapters.find { it.id == cid && !it.isPlayed }
+            }
+            val latestTouchedUnplayed = chapters
+                .filter { !it.isPlayed && (it.lastPlayedAtMs > 0L || it.positionMs > 0L) }
+                .maxWithOrNull(
+                    compareBy<AudiobookItem> { it.lastPlayedAtMs }
+                        .thenBy { if (it.positionMs > 0L) 1 else 0 }
+                )
+            val afterLastPlayed: AudiobookItem? = run {
+                val mostRecentPlayed = chapters
+                    .withIndex()
+                    .filter { it.value.isPlayed }
+                    .maxWithOrNull(
+                        compareBy<IndexedValue<AudiobookItem>> { it.value.lastPlayedAtMs }
+                            .thenBy { it.index }
+                    )
+                if (mostRecentPlayed != null) {
+                    chapters.drop(mostRecentPlayed.index + 1).firstOrNull { !it.isPlayed }
+                } else {
+                    null
+                }
+            }
+            val firstUnplayed = chapters.firstOrNull { !it.isPlayed }
+            activeUnplayed ?: latestTouchedUnplayed ?: afterLastPlayed ?: firstUnplayed ?: first
+        }
+
         val anyProgress = playedCount > 0 || chapters.any { it.positionMs > 0L }
         val covKey = chapters.firstOrNull { it.coverKey.isNotBlank() }?.coverKey ?: first.effectiveCoverKey()
 
@@ -200,11 +271,45 @@ fun groupAudiobooksIntoBooks(
                 playedChaptersCount = playedCount,
                 isAllPlayed = allPlayed,
                 hasProgress = anyProgress,
-                resumeChapter = resume
+                resumeChapter = resume,
+                lastPlayedAtMs = groupLastPlayedAt
             )
         )
     }
-    return groups
+
+    return groups.sortedWith { a, b ->
+        val aInProgress = !a.isAllPlayed && (a.hasProgress || a.lastPlayedAtMs > 0L)
+        val bInProgress = !b.isAllPlayed && (b.hasProgress || b.lastPlayedAtMs > 0L)
+        when {
+            aInProgress && !bInProgress -> -1
+            !aInProgress && bInProgress -> 1
+            aInProgress && bInProgress -> {
+                val timeCmp = b.lastPlayedAtMs.compareTo(a.lastPlayedAtMs)
+                if (timeCmp != 0) timeCmp else naturalCompareStrings(a.title, b.title)
+            }
+            !a.isAllPlayed && b.isAllPlayed -> -1
+            a.isAllPlayed && !b.isAllPlayed -> 1
+            else -> naturalCompareStrings(a.title, b.title)
+        }
+    }
+}
+
+fun findBestResumeAudiobook(
+    items: List<AudiobookItem>,
+    current: AudiobookItem?
+): AudiobookItem? {
+    if (items.isEmpty()) return null
+    if (current != null) {
+        val liveCurrent = items.find { it.id == current.id }
+        if (liveCurrent != null && !liveCurrent.isPlayed) {
+            return liveCurrent
+        }
+    }
+    val grouped = groupAudiobooksIntoBooks(items, current?.id)
+    val bestActiveGroup = grouped.firstOrNull { !it.isAllPlayed && (it.hasProgress || it.lastPlayedAtMs > 0L) }
+        ?: grouped.firstOrNull { !it.isAllPlayed }
+        ?: grouped.firstOrNull()
+    return bestActiveGroup?.resumeChapter ?: items.firstOrNull()
 }
 
 val SUPPORTED_AUDIO_EXTENSIONS: Set<String> = setOf(
@@ -679,6 +784,7 @@ expect object RadioController {
     val stationIcons: StateFlow<kotlin.collections.Map<String, ByteArray>>
     val isUpdatingStations: StateFlow<Boolean>
     val sleepTimerRemainingMinutes: StateFlow<Int>
+    val isPreAlarmSupported: Boolean
     val isPreAlarmEnabled: StateFlow<Boolean>
     val preAlarmLabel: StateFlow<String>
     val volumePercent: StateFlow<Int>
@@ -700,6 +806,9 @@ expect object RadioController {
     fun setWatchStationListOpen(open: Boolean)
     fun onRotaryScroll(delta: Float)
 
+    fun switchToRadioMode(autoPlayIfWasPlaying: Boolean)
+    fun switchToAudiobookMode(autoPlayIfWasPlaying: Boolean)
+
     fun selectAndPlayStation(station: RadioStation)
     fun selectStationVariant(station: RadioStation, variant: StreamVariant)
     fun saveCurrentToPreset(index: Int)
@@ -712,6 +821,8 @@ expect object RadioController {
     fun pickAudiobookFiles()
     fun pickAudiobookFolder()
     fun selectAndPlayAudiobook(item: AudiobookItem)
+    fun restartAudiobookGroup(groupKey: String)
+    fun markPreviousChaptersPlayed(upToItemId: String)
     fun requestAudiobookCover(item: AudiobookItem)
     fun seekAudiobookTo(positionMs: Long)
     fun seekAudiobookRelative(deltaMs: Long)

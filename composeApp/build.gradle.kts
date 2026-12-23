@@ -18,17 +18,6 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-listOf(
-    "src/commonMain/kotlin/cz/taximares/humorradio",
-    "src/androidMain/kotlin/cz/taximares/humorradio",
-    "src/iosMain/kotlin/cz/taximares/humorradio"
-).forEach { relPath ->
-    val dir = project.file(relPath)
-    if (dir.exists()) {
-        dir.deleteRecursively()
-    }
-}
-
 kotlin {
     androidTarget {
         compilations.all {
@@ -39,7 +28,6 @@ kotlin {
     }
 
     listOf(
-        iosX64(),
         iosArm64(),
         iosSimulatorArm64()
     ).forEach { iosTarget ->
@@ -70,7 +58,6 @@ kotlin {
         val iosMain by creating {
             dependsOn(commonMain)
         }
-        val iosX64Main by getting { dependsOn(iosMain) }
         val iosArm64Main by getting { dependsOn(iosMain) }
         val iosSimulatorArm64Main by getting { dependsOn(iosMain) }
     }
@@ -131,6 +118,9 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        jniLibs {
+            useLegacyPackaging = false
         }
     }
 }

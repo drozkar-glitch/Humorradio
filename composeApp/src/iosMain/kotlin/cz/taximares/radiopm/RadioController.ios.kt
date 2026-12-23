@@ -19,6 +19,7 @@ import platform.AVFAudio.setActive
 import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerItem
 import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
+import platform.AVFoundation.AVPlayerItemFailedToPlayToEndTimeNotification
 import platform.AVFoundation.currentItem
 import platform.AVFoundation.currentTime
 import platform.AVFoundation.duration
@@ -45,6 +46,7 @@ import platform.darwin.dispatch_get_global_queue
 import platform.darwin.dispatch_get_main_queue
 import platform.darwin.dispatch_time
 import platform.posix.memcpy
+import platform.posix.time
 
 actual fun decodeByteArrayToImageBitmap(bytes: ByteArray): ImageBitmap? {
     return try {
@@ -74,8 +76,14 @@ actual object RadioController {
     private const val KEY_PRESET_PREFIX = "saved_preset_v1_"
     private const val KEY_CACHED_STATIONS_IOS = "cached_stations_ios_v2_czsk"
     private const val KEY_AUDIOBOOKS_IOS = "saved_audiobooks_ios_v1"
+    private const val KEY_AUDIOBOOK_HISTORY_IOS = "saved_audiobook_history_ios_v1"
     private const val KEY_LAST_AUDIOBOOK_ID = "last_audiobook_id_v1"
     private const val KEY_LAST_MODE = "last_playback_mode_v1"
+    private const val MAX_HISTORY_ENTRIES = 3000
+
+    const val NOTIF_NOW_PLAYING_CHANGED = "RadioPMNowPlayingChanged"
+    const val NOTIF_REMOTE_SEEK = "RadioPMRemoteSeek"
+    const val NOTIF_APP_WILL_BACKGROUND = "RadioPMAppWillBackground"
 
     private val DECIMAL_ENTITY_REGEX = Regex("&#(\\d+);")
     private val HEX_ENTITY_REGEX = Regex("&#[xX]([0-9a-fA-F]+);")
@@ -85,7 +93,18 @@ actual object RadioController {
     private var wasPlayingBeforeInterruption = false
     private var rdsPollingActive = false
     private var audiobookPollingActive = false
+    private var pendingAudiobookSeekMs: Long = -1L
+    private var currentAudiobookItemFailed = false
+    private var audiobookLoadToken: Int = 0
+    private var radioLoadToken: Int = 0
+    private var triedBackupForCurrentStation = false
+    private var sleepTimerGeneration: Int = 0
+    private var watchScrollCounter: Long = 0L
+    private var monotonicTickCounter: Long = 0L
+
     private val loadingCoverKeys = mutableSetOf<String>()
+    private val loadingIconUrls = mutableSetOf<String>()
+    private val audiobookHistoryMap = LinkedHashMap<String, AudiobookHistoryEntry>()
 
     private val WINDOWS_1250_TABLE = charArrayOf(
         '\u20AC', ' ', '\u201A', ' ', '\u201E', '\u2026', '\u2020', '\u2021',
@@ -135,6 +154,8 @@ actual object RadioController {
     private val _sleepTimerRemainingMinutes = MutableStateFlow(0)
     actual val sleepTimerRemainingMinutes: StateFlow<Int> = _sleepTimerRemainingMinutes.asStateFlow()
 
+    actual val isPreAlarmSupported: Boolean = false
+
     private val _isPreAlarmEnabled = MutableStateFlow(false)
     actual val isPreAlarmEnabled: StateFlow<Boolean> = _isPreAlarmEnabled.asStateFlow()
 
@@ -173,10 +194,78 @@ actual object RadioController {
     actual val isImportingAudiobooks: StateFlow<Boolean> = _isImportingAudiobooks.asStateFlow()
 
     init {
+        ensureAudioObservers()
         loadCachedStationsFromDefaults()
         loadSavedStateFromDefaults()
         loadAudiobooksFromDefaults()
         refreshOnlineStations()
+    }
+
+    private fun currentEpochMs(): Long {
+        monotonicTickCounter = (monotonicTickCounter + 1L) % 1000L
+        return (time(null).toLong() * 1000L) + monotonicTickCounter
+    }
+
+    private fun notifyIosNowPlayingBridge() {
+        NSNotificationCenter.defaultCenter.postNotificationName(NOTIF_NOW_PLAYING_CHANGED, `object` = null)
+    }
+
+    internal fun getNowPlayingTitleForIos(): String {
+        return if (_playbackMode.value == PlaybackMode.AUDIOBOOK) {
+            _currentAudiobook.value?.title ?: "Audiokniha"
+        } else {
+            _currentStation.value.name
+        }
+    }
+
+    internal fun getNowPlayingSubtitleForIos(): String {
+        return if (_playbackMode.value == PlaybackMode.AUDIOBOOK) {
+            _currentAudiobook.value?.effectiveBookTitle() ?: "Rádio PM"
+        } else {
+            _rdsText.value.ifBlank { "Rádio PM • živé vysílání" }
+        }
+    }
+
+    internal fun handleIosRemotePlay() {
+        if (!_isPlaying.value) togglePlayback()
+    }
+
+    internal fun handleIosRemotePause() {
+        if (_isPlaying.value) togglePlayback()
+    }
+
+    private fun recordHistoryItem(item: AudiobookItem) {
+        val sig = item.historySignature()
+        if (sig.isBlank()) return
+        val existing = audiobookHistoryMap[sig]
+        val shouldKeep = item.isPlayed || item.positionMs > 0L || item.lastPlayedAtMs > 0L || existing != null
+        if (!shouldKeep) return
+        val effectiveDur = if (item.durationMs > 0L) item.durationMs else (existing?.durationMs ?: 0L)
+        val effectiveTime = if (item.lastPlayedAtMs > 0L) item.lastPlayedAtMs else (existing?.lastPlayedAtMs ?: 0L)
+        audiobookHistoryMap[sig] = AudiobookHistoryEntry(
+            signature = sig,
+            positionMs = if (item.isPlayed) 0L else item.positionMs.coerceAtLeast(0L),
+            durationMs = effectiveDur,
+            isPlayed = item.isPlayed,
+            lastPlayedAtMs = effectiveTime
+        )
+        if (audiobookHistoryMap.size > MAX_HISTORY_ENTRIES) {
+            val keep = audiobookHistoryMap.values
+                .sortedByDescending { it.lastPlayedAtMs }
+                .take(MAX_HISTORY_ENTRIES)
+            audiobookHistoryMap.clear()
+            for (e in keep) audiobookHistoryMap[e.signature] = e
+        }
+    }
+
+    private fun applySavedHistoryToItem(item: AudiobookItem): AudiobookItem {
+        val hist = audiobookHistoryMap[item.historySignature()] ?: return item
+        return item.copy(
+            positionMs = if (hist.isPlayed) 0L else hist.positionMs,
+            durationMs = if (hist.durationMs > 0L) hist.durationMs else item.durationMs,
+            isPlayed = hist.isPlayed,
+            lastPlayedAtMs = hist.lastPlayedAtMs
+        )
     }
 
     private fun serializeAudiobook(item: AudiobookItem): String {
@@ -190,7 +279,8 @@ actual object RadioController {
             item.positionMs.toString(),
             item.durationMs.toString(),
             if (item.isPlayed) "1" else "0",
-            item.coverKey.replace("\t", "").replace("\n", "")
+            item.coverKey.replace("\t", "").replace("\n", ""),
+            item.lastPlayedAtMs.toString()
         ).joinToString("\t")
     }
 
@@ -211,29 +301,79 @@ actual object RadioController {
             positionMs = p[6].toLongOrNull() ?: 0L,
             durationMs = p[7].toLongOrNull() ?: 0L,
             isPlayed = p[8] == "1",
-            coverKey = p.getOrNull(9)?.trim().orEmpty()
+            coverKey = p.getOrNull(9)?.trim().orEmpty(),
+            lastPlayedAtMs = p.getOrNull(10)?.trim()?.toLongOrNull() ?: 0L
+        )
+    }
+
+    private fun serializeHistoryEntry(h: AudiobookHistoryEntry): String {
+        return listOf(
+            h.signature.replace("\t", " ").replace("\n", " "),
+            h.positionMs.toString(),
+            h.durationMs.toString(),
+            if (h.isPlayed) "1" else "0",
+            h.lastPlayedAtMs.toString()
+        ).joinToString("\t")
+    }
+
+    private fun deserializeHistoryEntry(line: String): AudiobookHistoryEntry? {
+        val p = line.split("\t")
+        if (p.size < 5) return null
+        val sig = p[0].trim()
+        if (sig.isEmpty()) return null
+        return AudiobookHistoryEntry(
+            signature = sig,
+            positionMs = p[1].toLongOrNull() ?: 0L,
+            durationMs = p[2].toLongOrNull() ?: 0L,
+            isPlayed = p[3] == "1",
+            lastPlayedAtMs = p[4].toLongOrNull() ?: 0L
         )
     }
 
     private fun saveAudiobooksToDefaults() {
         val defs = NSUserDefaults.standardUserDefaults
+        for (item in _audiobooks.value) {
+            recordHistoryItem(item)
+        }
         val raw = _audiobooks.value.joinToString("\n") { serializeAudiobook(it) }
+        val rawHist = audiobookHistoryMap.values.joinToString("\n") { serializeHistoryEntry(it) }
         defs.setObject(raw, forKey = KEY_AUDIOBOOKS_IOS)
+        defs.setObject(rawHist, forKey = KEY_AUDIOBOOK_HISTORY_IOS)
         _currentAudiobook.value?.let { defs.setObject(it.id, forKey = KEY_LAST_AUDIOBOOK_ID) }
         defs.setObject(_playbackMode.value.name, forKey = KEY_LAST_MODE)
     }
 
     private fun loadAudiobooksFromDefaults() {
         val defs = NSUserDefaults.standardUserDefaults
+        audiobookHistoryMap.clear()
+        val rawHist = defs.stringForKey(KEY_AUDIOBOOK_HISTORY_IOS).orEmpty()
+        if (rawHist.isNotBlank()) {
+            for (line in rawHist.split("\n")) {
+                val t = line.trim()
+                if (t.isNotEmpty()) {
+                    val parsed = deserializeHistoryEntry(t)
+                    if (parsed != null) audiobookHistoryMap[parsed.signature] = parsed
+                }
+            }
+        }
+
         val raw = defs.stringForKey(KEY_AUDIOBOOKS_IOS).orEmpty()
         if (raw.isNotBlank()) {
             val loaded = raw.split("\n").mapNotNull { line ->
                 val t = line.trim()
-                if (t.isNotEmpty()) deserializeAudiobook(t) else null
+                if (t.isEmpty()) null else deserializeAudiobook(t)?.let { base ->
+                    if (base.lastPlayedAtMs == 0L && !base.isPlayed && base.positionMs == 0L) {
+                        applySavedHistoryToItem(base)
+                    } else {
+                        recordHistoryItem(base)
+                        base
+                    }
+                }
             }
             _audiobooks.value = loaded
             val lastId = defs.stringForKey(KEY_LAST_AUDIOBOOK_ID)
-            val found = loaded.find { it.id == lastId } ?: loaded.firstOrNull()
+            val savedFound = loaded.find { it.id == lastId }
+            val found = findBestResumeAudiobook(loaded, savedFound)
             _currentAudiobook.value = found
             if (found != null) {
                 _audiobookPositionMs.value = found.positionMs
@@ -243,6 +383,10 @@ actual object RadioController {
         }
         if (defs.stringForKey(KEY_LAST_MODE) == PlaybackMode.AUDIOBOOK.name && _currentAudiobook.value != null) {
             _playbackMode.value = PlaybackMode.AUDIOBOOK
+            val cur = _currentAudiobook.value
+            if (cur != null && cur.positionMs > 0L) {
+                _statusMessage.value = "Připraveno od ${formatAudioDuration(cur.positionMs)}"
+            }
         }
     }
 
@@ -537,8 +681,7 @@ actual object RadioController {
                 if ((b1 and 0xC0) == 0x80) {
                     val cp = ((b0 and 0x1F) shl 6) or (b1 and 0x3F)
                     sb.append(if (cp in 0x80..0xFF) WINDOWS_1250_TABLE[cp - 0x80] else cp.toChar())
-                    i++
-                    i++
+                    i += 2
                 } else {
                     sb.append(WINDOWS_1250_TABLE[b0 - 0x80])
                     i++
@@ -600,7 +743,10 @@ actual object RadioController {
                         val combined = if (artist.isNotEmpty() && title.isNotEmpty()) "$artist — $title" else title
                         if (combined.isNotEmpty()) {
                             dispatch_async(dispatch_get_main_queue()) {
-                                if (_isPlaying.value && _playbackMode.value == PlaybackMode.RADIO) _rdsText.value = combined
+                                if (_isPlaying.value && _playbackMode.value == PlaybackMode.RADIO) {
+                                    _rdsText.value = combined
+                                    notifyIosNowPlayingBridge()
+                                }
                             }
                         }
                     }
@@ -609,6 +755,16 @@ actual object RadioController {
         }
         val delay = dispatch_time(DISPATCH_TIME_NOW, (10L * NSEC_PER_SEC.toLong()))
         dispatch_after(delay, dispatch_get_main_queue()) { scheduleNextIosRdsPoll() }
+    }
+
+    private fun tryFallbackRadioStreamIos() {
+        if (_playbackMode.value != PlaybackMode.RADIO || !_isPlaying.value) return
+        val st = _currentStation.value
+        if (!triedBackupForCurrentStation && st.backupUrl.isNotBlank() && st.backupUrl != st.streamUrl) {
+            triedBackupForCurrentStation = true
+            _statusMessage.value = "Přepínám na záložní stream..."
+            playResolvedStreamUrlIos(st.backupUrl, st.name)
+        }
     }
 
     private fun startAudiobookProgressPolling() {
@@ -623,20 +779,39 @@ actual object RadioController {
             return
         }
         syncCurrentAudiobookProgress(persist = true)
+        notifyIosNowPlayingBridge()
         val delay = dispatch_time(DISPATCH_TIME_NOW, (1000L * NSEC_PER_MSEC.toLong()))
         dispatch_after(delay, dispatch_get_main_queue()) { scheduleNextAudiobookTick() }
     }
 
+    private fun isLocalAvItemReady(avItem: AVPlayerItem): Boolean {
+        val durSec = CMTimeGetSeconds(avItem.duration)
+        return !durSec.isNaN() && durSec.isFinite() && durSec > 0.0
+    }
+
     private fun syncCurrentAudiobookProgress(persist: Boolean) {
+        if (pendingAudiobookSeekMs >= 0L || currentAudiobookItemFailed) return
         val p = player ?: return
+        val avItem = p.currentItem ?: return
+        if (!isLocalAvItemReady(avItem)) return
         val curItem = _currentAudiobook.value ?: return
         val posSec = CMTimeGetSeconds(p.currentTime())
-        val durSec = p.currentItem?.let { CMTimeGetSeconds(it.duration) } ?: 0.0
-        val posMs = if (!posSec.isNaN() && posSec.isFinite() && posSec >= 0.0) (posSec * 1000.0).toLong() else curItem.positionMs
+        if (posSec.isNaN() || !posSec.isFinite() || posSec < 0.0) return
+        val durSec = CMTimeGetSeconds(avItem.duration)
+        val posMs = (posSec * 1000.0).toLong()
         val durMs = if (!durSec.isNaN() && durSec.isFinite() && durSec > 0.0) (durSec * 1000.0).toLong() else curItem.durationMs
+        if (posMs < 500L && curItem.positionMs > 5_000L) {
+            return
+        }
+        val now = currentEpochMs()
         _audiobookPositionMs.value = posMs
         if (durMs > 0L) _audiobookDurationMs.value = durMs
-        val updated = curItem.copy(positionMs = posMs, durationMs = if (durMs > 0L) durMs else curItem.durationMs)
+        val updated = curItem.copy(
+            positionMs = posMs,
+            durationMs = if (durMs > 0L) durMs else curItem.durationMs,
+            lastPlayedAtMs = now
+        )
+        recordHistoryItem(updated)
         _currentAudiobook.value = updated
         _audiobooks.value = _audiobooks.value.map { if (it.id == updated.id) updated else it }
         if (persist) saveAudiobooksToDefaults()
@@ -654,6 +829,7 @@ actual object RadioController {
                 player?.pause()
                 _isPlaying.value = false
                 _statusMessage.value = "Pozastaveno (hovor)"
+                notifyIosNowPlayingBridge()
             } else if (typeVal == 0uL && wasPlayingBeforeInterruption) {
                 wasPlayingBeforeInterruption = false
                 if (_playbackMode.value == PlaybackMode.AUDIOBOOK) _currentAudiobook.value?.let { selectAndPlayAudiobook(it) }
@@ -662,10 +838,41 @@ actual object RadioController {
         }
         center.addObserverForName(AVAudioSessionRouteChangeNotification, null, NSOperationQueue.mainQueue) { notification ->
             val reasonVal = (notification?.userInfo?.get(AVAudioSessionRouteChangeReasonKey) as? NSNumber)?.unsignedLongValue ?: 0uL
-            if (reasonVal == 2uL && _isPlaying.value) player?.play()
+            if (reasonVal == 2uL && _isPlaying.value) {
+                if (_playbackMode.value == PlaybackMode.AUDIOBOOK) syncCurrentAudiobookProgress(persist = true)
+                player?.pause()
+                _isPlaying.value = false
+                _statusMessage.value = "Pozastaveno (sluchátka odpojena)"
+                notifyIosNowPlayingBridge()
+            }
         }
         center.addObserverForName(AVPlayerItemDidPlayToEndTimeNotification, null, NSOperationQueue.mainQueue) { _ ->
             if (_playbackMode.value == PlaybackMode.AUDIOBOOK) onAudiobookFinished()
+        }
+        center.addObserverForName(AVPlayerItemFailedToPlayToEndTimeNotification, null, NSOperationQueue.mainQueue) { _ ->
+            if (_playbackMode.value == PlaybackMode.RADIO) {
+                tryFallbackRadioStreamIos()
+            } else {
+                currentAudiobookItemFailed = true
+                pendingAudiobookSeekMs = -1L
+                _isPlaying.value = false
+                _statusMessage.value = "Nelze přehrát soubor"
+                notifyIosNowPlayingBridge()
+            }
+        }
+        center.addObserverForName(NOTIF_REMOTE_SEEK, null, NSOperationQueue.mainQueue) { notification ->
+            val sec = (notification?.`object` as? NSNumber)?.doubleValue
+            if (sec != null && !sec.isNaN() && sec.isFinite() && sec >= 0.0) {
+                seekAudiobookTo((sec * 1000.0).toLong())
+            }
+        }
+        center.addObserverForName(NOTIF_APP_WILL_BACKGROUND, null, NSOperationQueue.mainQueue) { _ ->
+            if (_playbackMode.value == PlaybackMode.AUDIOBOOK && _isPlaying.value) {
+                syncCurrentAudiobookProgress(persist = true)
+            } else {
+                saveAudiobooksToDefaults()
+            }
+            NSUserDefaults.standardUserDefaults.synchronize()
         }
     }
 
@@ -674,9 +881,31 @@ actual object RadioController {
             ?: sourceList.filter { it.effectiveBookKey() == bookKey }
     }
 
+    private fun finalizeOutgoingChapterIfNearEnd(outgoingId: String?, nextId: String) {
+        if (outgoingId.isNullOrBlank() || outgoingId == nextId) return
+        val cur = _audiobooks.value.find { it.id == outgoingId } ?: return
+        val livePos = if (_currentAudiobook.value?.id == outgoingId) {
+            maxOf(_audiobookPositionMs.value, cur.positionMs)
+        } else {
+            cur.positionMs
+        }
+        val liveDur = if (_currentAudiobook.value?.id == outgoingId && _audiobookDurationMs.value > 0L) {
+            _audiobookDurationMs.value
+        } else {
+            cur.durationMs
+        }
+        if (!cur.isPlayed && isChapterEffectivelyFinished(livePos, liveDur)) {
+            val done = cur.copy(isPlayed = true, positionMs = 0L, durationMs = liveDur, lastPlayedAtMs = currentEpochMs())
+            recordHistoryItem(done)
+            _audiobooks.value = _audiobooks.value.map { if (it.id == done.id) done else it }
+        }
+    }
+
     private fun onAudiobookFinished() {
         val finished = _currentAudiobook.value ?: return
-        val marked = finished.copy(positionMs = 0L, isPlayed = true)
+        pendingAudiobookSeekMs = -1L
+        val marked = finished.copy(positionMs = 0L, isPlayed = true, lastPlayedAtMs = currentEpochMs())
+        recordHistoryItem(marked)
         val newList = _audiobooks.value.map { if (it.id == marked.id) marked else it }
         _audiobooks.value = newList
         _currentAudiobook.value = marked
@@ -694,6 +923,7 @@ actual object RadioController {
         } else {
             _isPlaying.value = false
             _statusMessage.value = "Audiokniha dohrána"
+            notifyIosNowPlayingBridge()
         }
     }
 
@@ -702,7 +932,10 @@ actual object RadioController {
     }
 
     actual fun onRotaryScroll(delta: Float) {
-        if (_isWatchStationListOpen.value) _watchListScrollEvent.value = 1L to delta
+        if (_isWatchStationListOpen.value) {
+            watchScrollCounter++
+            _watchListScrollEvent.value = watchScrollCounter to delta
+        }
     }
 
     actual fun adjustVolume(direction: Int) {
@@ -711,15 +944,19 @@ actual object RadioController {
 
     actual fun togglePlayback() {
         if (_playbackMode.value == PlaybackMode.AUDIOBOOK) {
-            val cur = _currentAudiobook.value
             if (_isPlaying.value) {
                 wasPlayingBeforeInterruption = false
                 syncCurrentAudiobookProgress(persist = true)
+                pendingAudiobookSeekMs = -1L
                 player?.pause()
                 _isPlaying.value = false
-                _statusMessage.value = "Pozastaveno"
-            } else if (cur != null) {
-                selectAndPlayAudiobook(cur)
+                val pos = _audiobookPositionMs.value
+                val posLbl = if (pos > 0L) " (${formatAudioDuration(pos)})" else ""
+                _statusMessage.value = "Pozastaveno$posLbl"
+                notifyIosNowPlayingBridge()
+            } else {
+                val cur = findBestResumeAudiobook(_audiobooks.value, _currentAudiobook.value)
+                if (cur != null) selectAndPlayAudiobook(cur)
             }
             return
         }
@@ -730,6 +967,7 @@ actual object RadioController {
             _isPlaying.value = false
             _statusMessage.value = "Zastaveno"
             _rdsText.value = ""
+            notifyIosNowPlayingBridge()
         } else {
             playStation(_currentStation.value)
         }
@@ -737,11 +975,13 @@ actual object RadioController {
 
     actual fun playNextStation() {
         if (_playbackMode.value == PlaybackMode.AUDIOBOOK) {
+            if (_isPlaying.value) syncCurrentAudiobookProgress(persist = false)
             val cur = _currentAudiobook.value ?: return
             val chapters = orderedChaptersOfSameBook(cur.effectiveBookKey(), _audiobooks.value)
             if (chapters.isEmpty()) return
             val idx = chapters.indexOfFirst { it.id == cur.id }
             val next = if (idx in chapters.indices) chapters[(idx + 1) % chapters.size] else chapters.first()
+            finalizeOutgoingChapterIfNearEnd(cur.id, next.id)
             selectAndPlayAudiobook(next)
             return
         }
@@ -756,6 +996,7 @@ actual object RadioController {
 
     actual fun playPreviousStation() {
         if (_playbackMode.value == PlaybackMode.AUDIOBOOK) {
+            if (_isPlaying.value) syncCurrentAudiobookProgress(persist = true)
             val cur = _currentAudiobook.value ?: return
             val chapters = orderedChaptersOfSameBook(cur.effectiveBookKey(), _audiobooks.value)
             if (chapters.isEmpty()) return
@@ -773,8 +1014,55 @@ actual object RadioController {
         selectAndPlayStation(prev)
     }
 
+    actual fun switchToRadioMode(autoPlayIfWasPlaying: Boolean) {
+        val wasPlaying = _isPlaying.value
+        if (_playbackMode.value == PlaybackMode.AUDIOBOOK && wasPlaying) {
+            syncCurrentAudiobookProgress(persist = true)
+        }
+        pendingAudiobookSeekMs = -1L
+        _playbackMode.value = PlaybackMode.RADIO
+        if (wasPlaying && autoPlayIfWasPlaying) {
+            playStation(_currentStation.value)
+        } else {
+            if (wasPlaying) {
+                player?.pause()
+                _isPlaying.value = false
+            }
+            _statusMessage.value = "Připraveno k poslechu"
+            saveLastStationToDefaults(_currentStation.value)
+            notifyIosNowPlayingBridge()
+        }
+    }
+
+    actual fun switchToAudiobookMode(autoPlayIfWasPlaying: Boolean) {
+        val target = findBestResumeAudiobook(_audiobooks.value, _currentAudiobook.value) ?: return
+        val wasPlaying = _isPlaying.value
+        rdsPollingActive = false
+        _playbackMode.value = PlaybackMode.AUDIOBOOK
+        _currentAudiobook.value = target
+        _audiobookPositionMs.value = target.positionMs
+        _audiobookDurationMs.value = target.durationMs
+        requestAudiobookCover(target)
+        if (wasPlaying && autoPlayIfWasPlaying) {
+            selectAndPlayAudiobook(target)
+        } else {
+            if (wasPlaying) {
+                player?.pause()
+                _isPlaying.value = false
+            }
+            _statusMessage.value = if (target.positionMs > 0L) {
+                "Připraveno od ${formatAudioDuration(target.positionMs)}"
+            } else {
+                "Připraveno k poslechu"
+            }
+            saveAudiobooksToDefaults()
+            notifyIosNowPlayingBridge()
+        }
+    }
+
     actual fun selectAndPlayStation(station: RadioStation) {
         if (_playbackMode.value == PlaybackMode.AUDIOBOOK && _isPlaying.value) syncCurrentAudiobookProgress(persist = true)
+        pendingAudiobookSeekMs = -1L
         _playbackMode.value = PlaybackMode.RADIO
         _currentStation.value = station
         saveLastStationToDefaults(station)
@@ -794,23 +1082,71 @@ actual object RadioController {
         selectAndPlayStation(updated)
     }
 
+    private fun resolvePlaylistStreamUrlIos(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        val lower = trimmed.lowercase()
+        if (!lower.endsWith(".m3u") && !lower.endsWith(".pls") && !lower.contains(".m3u?") && !lower.contains(".pls?")) {
+            return trimmed
+        }
+        val data = NSURL.URLWithString(trimmed)?.let { NSData.dataWithContentsOfURL(it) } ?: return trimmed
+        val len = data.length.toInt()
+        if (len !in 4..65536) return trimmed
+        val bytes = ByteArray(len)
+        bytes.usePinned { pinned -> memcpy(pinned.addressOf(0), data.bytes, data.length) }
+        val text = bytes.decodeToString()
+        for (rawLine in text.split("\n", "\r")) {
+            val l = rawLine.trim()
+            if (l.startsWith("http://", ignoreCase = true) || l.startsWith("https://", ignoreCase = true)) return l
+            if (l.startsWith("File", ignoreCase = true) && l.contains("=")) {
+                val afterEq = l.substringAfter("=").trim()
+                if (afterEq.startsWith("http", ignoreCase = true)) return afterEq
+            }
+        }
+        return trimmed
+    }
+
     private fun playStation(station: RadioStation) {
         ensureAudioObservers()
+        triedBackupForCurrentStation = false
+        _playbackMode.value = PlaybackMode.RADIO
+        _isPlaying.value = true
+        _statusMessage.value = "Připojuji: ${station.name}..."
+        _rdsText.value = ""
+        saveLastStationToDefaults(station)
+        playResolvedStreamUrlIos(station.streamUrl, station.name)
+    }
+
+    private fun playResolvedStreamUrlIos(targetUrl: String, stationName: String) {
+        val reqToken = ++radioLoadToken
+        val lower = targetUrl.trim().lowercase()
+        if (lower.endsWith(".m3u") || lower.endsWith(".pls") || lower.contains(".m3u?") || lower.contains(".pls?")) {
+            dispatch_async(dispatch_get_global_queue(0, 0u)) {
+                val resolved = resolvePlaylistStreamUrlIos(targetUrl)
+                dispatch_async(dispatch_get_main_queue()) {
+                    if (reqToken == radioLoadToken && _playbackMode.value == PlaybackMode.RADIO) {
+                        startAvPlayerDirectStreamIos(resolved, stationName)
+                    }
+                }
+            }
+        } else {
+            startAvPlayerDirectStreamIos(targetUrl.trim(), stationName)
+        }
+    }
+
+    private fun startAvPlayerDirectStreamIos(directUrl: String, stationName: String) {
         try {
             val session = AVAudioSession.sharedInstance()
             session.setCategory(AVAudioSessionCategoryPlayback, error = null)
             session.setActive(true, error = null)
         } catch (_: Exception) {
         }
-        val nsUrl = NSURL.URLWithString(station.streamUrl) ?: return
+        val nsUrl = NSURL.URLWithString(directUrl) ?: return
         val item = AVPlayerItem.playerItemWithURL(nsUrl)
         if (player == null) player = AVPlayer.playerWithPlayerItem(item) else player?.replaceCurrentItemWithPlayerItem(item)
         player?.play()
-        _playbackMode.value = PlaybackMode.RADIO
         _isPlaying.value = true
-        _statusMessage.value = "Hraje: ${station.name}"
-        _rdsText.value = ""
-        saveLastStationToDefaults(station)
+        _statusMessage.value = "Hraje: $stationName"
+        notifyIosNowPlayingBridge()
         startIosRdsPolling()
     }
 
@@ -833,41 +1169,93 @@ actual object RadioController {
     private fun mergeImportedAudiobooks(imported: List<AudiobookItem>) {
         if (imported.isEmpty()) return
         val existingById = _audiobooks.value.associateBy { it.id }
+        val existingBySig = _audiobooks.value.associateBy { it.historySignature() }
         val merged = _audiobooks.value.toMutableList()
-        for (item in imported) {
-            if (!existingById.containsKey(item.id)) merged.add(item)
+        for (rawItem in imported) {
+            val sig = rawItem.historySignature()
+            if (existingById.containsKey(rawItem.id) || existingBySig.containsKey(sig)) continue
+            merged.add(applySavedHistoryToItem(rawItem))
         }
         _audiobooks.value = merged
-        if (_currentAudiobook.value == null) _currentAudiobook.value = merged.firstOrNull()
+        if (_currentAudiobook.value == null) {
+            val best = findBestResumeAudiobook(merged, null)
+            _currentAudiobook.value = best
+            _audiobookPositionMs.value = best?.positionMs ?: 0L
+            _audiobookDurationMs.value = best?.durationMs ?: 0L
+        }
         saveAudiobooksToDefaults()
-        groupAudiobooksIntoBooks(merged).forEach { requestAudiobookCover(it.representativeItem) }
+        groupAudiobooksIntoBooks(merged, _currentAudiobook.value?.id).forEach { requestAudiobookCover(it.representativeItem) }
     }
 
     actual fun selectAndPlayAudiobook(item: AudiobookItem) {
         if (_playbackMode.value == PlaybackMode.AUDIOBOOK && _isPlaying.value && _currentAudiobook.value?.id != item.id) {
-            syncCurrentAudiobookProgress(persist = true)
+            syncCurrentAudiobookProgress(persist = false)
+            finalizeOutgoingChapterIfNearEnd(_currentAudiobook.value?.id, item.id)
         }
         ensureAudioObservers()
-        val latest = _audiobooks.value.find { it.id == item.id } ?: item
-        val startPosMs = if (latest.isPlayed && latest.positionMs <= 0L) 0L else latest.positionMs
-        val preparedItem = if (latest.isPlayed && startPosMs == 0L) latest.copy(isPlayed = false) else latest
+        val now = currentEpochMs()
+        val currentList = _audiobooks.value
+        val latest = currentList.find { it.id == item.id } ?: applySavedHistoryToItem(item)
+        val sameBookChapters = orderedChaptersOfSameBook(latest.effectiveBookKey(), currentList)
+        val latestIdx = sameBookChapters.indexOfFirst { it.id == latest.id }
+        val allFollowingWerePlayed = latest.isPlayed && latestIdx >= 0 &&
+            sameBookChapters.drop(latestIdx).all { it.isPlayed }
+        val idsToReset: Set<String> = if (allFollowingWerePlayed && sameBookChapters.size > 1) {
+            sameBookChapters.drop(latestIdx).map { it.id }.toSet()
+        } else {
+            emptySet()
+        }
 
+        val shouldRestartThis = latest.isPlayed && latest.positionMs <= 0L
+        val preparedItem = latest.copy(
+            isPlayed = false,
+            positionMs = if (shouldRestartThis || idsToReset.contains(latest.id)) 0L else latest.positionMs,
+            lastPlayedAtMs = now
+        )
+        val smartStartPosMs = computeSmartResumePositionMs(preparedItem.positionMs, preparedItem.durationMs)
+
+        val updatedList = currentList.map { existing ->
+            when {
+                existing.id == preparedItem.id -> {
+                    recordHistoryItem(preparedItem)
+                    preparedItem
+                }
+                idsToReset.contains(existing.id) -> {
+                    val reset = existing.copy(isPlayed = false, positionMs = 0L)
+                    recordHistoryItem(reset)
+                    reset
+                }
+                else -> existing
+            }
+        }
+
+        val loadToken = ++audiobookLoadToken
+        currentAudiobookItemFailed = false
+        pendingAudiobookSeekMs = smartStartPosMs
         _playbackMode.value = PlaybackMode.AUDIOBOOK
         _currentAudiobook.value = preparedItem
-        _audiobookPositionMs.value = startPosMs
+        _audiobookPositionMs.value = preparedItem.positionMs
         _audiobookDurationMs.value = preparedItem.durationMs
-        _audiobooks.value = _audiobooks.value.map { if (it.id == preparedItem.id) preparedItem else it }
-        _statusMessage.value = "Načítám: ${preparedItem.title}..."
+        _audiobooks.value = updatedList
+        _statusMessage.value = if (preparedItem.zipEntryPath.isNotEmpty()) {
+            "Rozbaluji: ${preparedItem.title}..."
+        } else {
+            "Načítám: ${preparedItem.title}..."
+        }
         rdsPollingActive = false
         _rdsText.value = ""
         requestAudiobookCover(preparedItem)
+        saveAudiobooksToDefaults()
 
         dispatch_async(dispatch_get_global_queue(0, 0u)) {
             val localPath = AudiobookStorageIos.resolvePlayablePath(preparedItem)
             dispatch_async(dispatch_get_main_queue()) {
+                if (loadToken != audiobookLoadToken || _playbackMode.value != PlaybackMode.AUDIOBOOK) return@dispatch_async
                 if (localPath == null) {
+                    pendingAudiobookSeekMs = -1L
                     _isPlaying.value = false
                     _statusMessage.value = "Soubor nelze otevřít"
+                    notifyIosNowPlayingBridge()
                     return@dispatch_async
                 }
                 try {
@@ -878,27 +1266,105 @@ actual object RadioController {
                 }
                 val fileUrl = NSURL.fileURLWithPath(localPath)
                 val avItem = AVPlayerItem.playerItemWithURL(fileUrl)
+                player?.pause()
                 if (player == null) player = AVPlayer.playerWithPlayerItem(avItem) else player?.replaceCurrentItemWithPlayerItem(avItem)
-                if (startPosMs > 0L) player?.seekToTime(CMTimeMakeWithSeconds(startPosMs.toDouble() / 1000.0, 1000))
-                player?.play()
                 _isPlaying.value = true
                 _statusMessage.value = "Audiokniha: ${preparedItem.title}"
-                saveAudiobooksToDefaults()
-                startAudiobookProgressPolling()
+                waitForItemReadyAndSeekIos(loadToken, avItem, smartStartPosMs, 45)
             }
         }
+    }
+
+    private fun waitForItemReadyAndSeekIos(
+        token: Int,
+        avItem: AVPlayerItem,
+        targetStartPosMs: Long,
+        attemptsLeft: Int
+    ) {
+        if (token != audiobookLoadToken || _playbackMode.value != PlaybackMode.AUDIOBOOK || currentAudiobookItemFailed) return
+        if (isLocalAvItemReady(avItem) || attemptsLeft <= 0) {
+            if (targetStartPosMs > 0L) {
+                player?.seekToTime(CMTimeMakeWithSeconds(targetStartPosMs.toDouble() / 1000.0, 1000))
+            }
+            player?.play()
+            val settleDelay = dispatch_time(DISPATCH_TIME_NOW, (320L * NSEC_PER_MSEC.toLong()))
+            dispatch_after(settleDelay, dispatch_get_main_queue()) {
+                if (token == audiobookLoadToken) {
+                    pendingAudiobookSeekMs = -1L
+                    startAudiobookProgressPolling()
+                    notifyIosNowPlayingBridge()
+                }
+            }
+            return
+        }
+        val retryDelay = dispatch_time(DISPATCH_TIME_NOW, (60L * NSEC_PER_MSEC.toLong()))
+        dispatch_after(retryDelay, dispatch_get_main_queue()) {
+            waitForItemReadyAndSeekIos(token, avItem, targetStartPosMs, attemptsLeft - 1)
+        }
+    }
+
+    actual fun restartAudiobookGroup(groupKey: String) {
+        val chapters = orderedChaptersOfSameBook(groupKey, _audiobooks.value)
+        val first = chapters.firstOrNull() ?: return
+        val resetIds = chapters.map { it.id }.toSet()
+        val updated = _audiobooks.value.map { item ->
+            if (resetIds.contains(item.id)) {
+                val reset = item.copy(isPlayed = false, positionMs = 0L)
+                recordHistoryItem(reset)
+                reset
+            } else {
+                item
+            }
+        }
+        _audiobooks.value = updated
+        saveAudiobooksToDefaults()
+        val freshFirst = updated.find { it.id == first.id } ?: first.copy(isPlayed = false, positionMs = 0L)
+        selectAndPlayAudiobook(freshFirst)
+    }
+
+    actual fun markPreviousChaptersPlayed(upToItemId: String) {
+        val target = _audiobooks.value.find { it.id == upToItemId } ?: return
+        val chapters = orderedChaptersOfSameBook(target.effectiveBookKey(), _audiobooks.value)
+        val idx = chapters.indexOfFirst { it.id == upToItemId }
+        if (idx <= 0) return
+        val prevIds = chapters.subList(0, idx).map { it.id }.toSet()
+        val now = currentEpochMs()
+        val updated = _audiobooks.value.map { item ->
+            if (prevIds.contains(item.id) && !item.isPlayed) {
+                val marked = item.copy(
+                    isPlayed = true,
+                    positionMs = 0L,
+                    lastPlayedAtMs = if (item.lastPlayedAtMs > 0L) item.lastPlayedAtMs else (now - 1000L)
+                )
+                recordHistoryItem(marked)
+                marked
+            } else {
+                item
+            }
+        }
+        _audiobooks.value = updated
+        _currentAudiobook.value = updated.find { it.id == _currentAudiobook.value?.id }
+        saveAudiobooksToDefaults()
     }
 
     actual fun seekAudiobookTo(positionMs: Long) {
         if (_playbackMode.value != PlaybackMode.AUDIOBOOK) return
         val target = positionMs.coerceAtLeast(0L)
+        val now = currentEpochMs()
+        pendingAudiobookSeekMs = target
         player?.seekToTime(CMTimeMakeWithSeconds(target.toDouble() / 1000.0, 1000))
+        val settleDelay = dispatch_time(DISPATCH_TIME_NOW, (250L * NSEC_PER_MSEC.toLong()))
+        dispatch_after(settleDelay, dispatch_get_main_queue()) {
+            if (pendingAudiobookSeekMs == target) pendingAudiobookSeekMs = -1L
+        }
         _audiobookPositionMs.value = target
         val cur = _currentAudiobook.value ?: return
-        val updated = cur.copy(positionMs = target)
+        val updated = cur.copy(positionMs = target, isPlayed = false, lastPlayedAtMs = now)
+        recordHistoryItem(updated)
         _currentAudiobook.value = updated
         _audiobooks.value = _audiobooks.value.map { if (it.id == updated.id) updated else it }
         saveAudiobooksToDefaults()
+        notifyIosNowPlayingBridge()
     }
 
     actual fun seekAudiobookRelative(deltaMs: Long) {
@@ -908,14 +1374,24 @@ actual object RadioController {
     }
 
     actual fun toggleAudiobookPlayed(itemId: String) {
+        val now = currentEpochMs()
         val updatedList = _audiobooks.value.map { item ->
             if (item.id == itemId) {
                 val nextPlayed = !item.isPlayed
-                item.copy(isPlayed = nextPlayed, positionMs = if (nextPlayed) 0L else item.positionMs)
+                val changed = item.copy(
+                    isPlayed = nextPlayed,
+                    positionMs = if (nextPlayed) 0L else item.positionMs,
+                    lastPlayedAtMs = now
+                )
+                recordHistoryItem(changed)
+                changed
             } else item
         }
         _audiobooks.value = updatedList
         _currentAudiobook.value = updatedList.find { it.id == _currentAudiobook.value?.id }
+        if (_currentAudiobook.value?.id == itemId && _currentAudiobook.value?.isPlayed == true) {
+            _audiobookPositionMs.value = 0L
+        }
         saveAudiobooksToDefaults()
     }
 
@@ -923,9 +1399,16 @@ actual object RadioController {
         val currentGroupItems = _audiobooks.value.filter { it.effectiveBookKey() == groupKey }
         if (currentGroupItems.isEmpty()) return
         val markPlayed = !currentGroupItems.all { it.isPlayed }
+        val now = currentEpochMs()
         val updatedList = _audiobooks.value.map { item ->
             if (item.effectiveBookKey() == groupKey) {
-                item.copy(isPlayed = markPlayed, positionMs = if (markPlayed) 0L else item.positionMs)
+                val changed = item.copy(
+                    isPlayed = markPlayed,
+                    positionMs = if (markPlayed) 0L else item.positionMs,
+                    lastPlayedAtMs = if (markPlayed) now else item.lastPlayedAtMs
+                )
+                recordHistoryItem(changed)
+                changed
             } else item
         }
         _audiobooks.value = updatedList
@@ -936,53 +1419,75 @@ actual object RadioController {
         saveAudiobooksToDefaults()
     }
 
+    private fun scheduleStorageCleanupIos(remaining: List<AudiobookItem>) {
+        val snapshot = remaining.toList()
+        dispatch_async(dispatch_get_global_queue(0, 0u)) {
+            AudiobookStorageIos.cleanupUnreferencedStorageFiles(snapshot)
+        }
+    }
+
     actual fun removeAudiobook(itemId: String) {
         val wasCurrent = _currentAudiobook.value?.id == itemId
         if (wasCurrent && _playbackMode.value == PlaybackMode.AUDIOBOOK && _isPlaying.value) {
+            pendingAudiobookSeekMs = -1L
             player?.pause()
             _isPlaying.value = false
             _statusMessage.value = "Připraveno k poslechu"
+            notifyIosNowPlayingBridge()
         }
         val remaining = _audiobooks.value.filterNot { it.id == itemId }
         _audiobooks.value = remaining
         if (wasCurrent) {
-            _currentAudiobook.value = remaining.firstOrNull()
-            _audiobookPositionMs.value = _currentAudiobook.value?.positionMs ?: 0L
-            _audiobookDurationMs.value = _currentAudiobook.value?.durationMs ?: 0L
+            val next = findBestResumeAudiobook(remaining, null)
+            _currentAudiobook.value = next
+            _audiobookPositionMs.value = next?.positionMs ?: 0L
+            _audiobookDurationMs.value = next?.durationMs ?: 0L
             if (remaining.isEmpty()) _playbackMode.value = PlaybackMode.RADIO
         }
         saveAudiobooksToDefaults()
+        scheduleStorageCleanupIos(remaining)
     }
 
     actual fun removeAudiobookGroup(groupKey: String) {
         val wasCurrentInGroup = _currentAudiobook.value?.effectiveBookKey() == groupKey
         if (wasCurrentInGroup && _playbackMode.value == PlaybackMode.AUDIOBOOK && _isPlaying.value) {
+            pendingAudiobookSeekMs = -1L
             player?.pause()
             _isPlaying.value = false
             _statusMessage.value = "Připraveno k poslechu"
+            notifyIosNowPlayingBridge()
         }
         val remaining = _audiobooks.value.filterNot { it.effectiveBookKey() == groupKey }
         _audiobooks.value = remaining
         if (wasCurrentInGroup) {
-            _currentAudiobook.value = remaining.firstOrNull()
-            _audiobookPositionMs.value = _currentAudiobook.value?.positionMs ?: 0L
-            _audiobookDurationMs.value = _currentAudiobook.value?.durationMs ?: 0L
+            val next = findBestResumeAudiobook(remaining, null)
+            _currentAudiobook.value = next
+            _audiobookPositionMs.value = next?.positionMs ?: 0L
+            _audiobookDurationMs.value = next?.durationMs ?: 0L
             if (remaining.isEmpty()) _playbackMode.value = PlaybackMode.RADIO
         }
         saveAudiobooksToDefaults()
+        scheduleStorageCleanupIos(remaining)
     }
 
     actual fun removePlayedAudiobooks() {
         val curId = _currentAudiobook.value?.id
-        val remaining = _audiobooks.value.filterNot { it.isPlayed && !(it.id == curId && _isPlaying.value) }
+        for (played in _audiobooks.value) {
+            if (played.isPlayed) recordHistoryItem(played)
+        }
+        val remaining = _audiobooks.value.filterNot {
+            it.isPlayed && !(it.id == curId && _isPlaying.value && _playbackMode.value == PlaybackMode.AUDIOBOOK)
+        }
         _audiobooks.value = remaining
         if (_currentAudiobook.value != null && remaining.none { it.id == curId }) {
-            _currentAudiobook.value = remaining.firstOrNull()
-            _audiobookPositionMs.value = _currentAudiobook.value?.positionMs ?: 0L
-            _audiobookDurationMs.value = _currentAudiobook.value?.durationMs ?: 0L
+            val next = findBestResumeAudiobook(remaining, null)
+            _currentAudiobook.value = next
+            _audiobookPositionMs.value = next?.positionMs ?: 0L
+            _audiobookDurationMs.value = next?.durationMs ?: 0L
             if (remaining.isEmpty()) _playbackMode.value = PlaybackMode.RADIO
         }
         saveAudiobooksToDefaults()
+        scheduleStorageCleanupIos(remaining)
     }
 
     actual fun saveCurrentToPreset(index: Int) {
@@ -1016,16 +1521,35 @@ actual object RadioController {
         }
     }
 
+    private fun putIconInBoundedCache(url: String, bytes: ByteArray) {
+        val cur = _stationIcons.value
+        val next = LinkedHashMap<String, ByteArray>(cur.size + 1)
+        next.putAll(cur)
+        next[url] = bytes
+        while (next.size > MAX_STATION_ICON_CACHE_ENTRIES) {
+            val eldestKey = next.keys.firstOrNull() ?: break
+            next.remove(eldestKey)
+        }
+        _stationIcons.value = next
+    }
+
     actual fun requestStationIcon(url: String) {
         val clean = url.trim()
         if (clean.isEmpty() || _stationIcons.value.containsKey(clean)) return
+        if (!loadingIconUrls.add(clean)) return
         dispatch_async(dispatch_get_global_queue(0, 0u)) {
             val data = NSURL.URLWithString(clean)?.let { NSData.dataWithContentsOfURL(it) }
-            if (data != null && data.length.toInt() in 1..(512 * 1024)) {
-                val bytes = ByteArray(data.length.toInt())
-                bytes.usePinned { pinned -> memcpy(pinned.addressOf(0), data.bytes, data.length) }
-                dispatch_async(dispatch_get_main_queue()) {
-                    _stationIcons.value = _stationIcons.value + (clean to bytes)
+            val bytes = if (data != null && data.length.toInt() in 1..(512 * 1024)) {
+                ByteArray(data.length.toInt()).also { arr ->
+                    arr.usePinned { pinned -> memcpy(pinned.addressOf(0), data.bytes, data.length) }
+                }
+            } else {
+                null
+            }
+            dispatch_async(dispatch_get_main_queue()) {
+                loadingIconUrls.remove(clean)
+                if (bytes != null && bytes.isNotEmpty()) {
+                    putIconInBoundedCache(clean, bytes)
                 }
             }
         }
@@ -1034,11 +1558,34 @@ actual object RadioController {
     actual fun cycleSleepTimer() {
         val options = listOf(0, 15, 30, 45, 60, 90)
         val cur = _sleepTimerRemainingMinutes.value
-        _sleepTimerRemainingMinutes.value = options.firstOrNull { it > cur } ?: 0
+        val nextMinutes = options.firstOrNull { it > cur } ?: 0
+        setIosSleepTimerMinutes(nextMinutes)
+    }
+
+    private fun setIosSleepTimerMinutes(minutes: Int) {
+        val gen = ++sleepTimerGeneration
+        _sleepTimerRemainingMinutes.value = minutes
+        if (minutes <= 0) return
+        scheduleNextIosSleepMinuteTick(gen)
+    }
+
+    private fun scheduleNextIosSleepMinuteTick(gen: Int) {
+        val oneMinuteDelay = dispatch_time(DISPATCH_TIME_NOW, (60L * NSEC_PER_SEC.toLong()))
+        dispatch_after(oneMinuteDelay, dispatch_get_main_queue()) {
+            if (gen != sleepTimerGeneration) return@dispatch_after
+            val rem = _sleepTimerRemainingMinutes.value - 1
+            if (rem <= 0) {
+                _sleepTimerRemainingMinutes.value = 0
+                if (_isPlaying.value) togglePlayback()
+            } else {
+                _sleepTimerRemainingMinutes.value = rem
+                scheduleNextIosSleepMinuteTick(gen)
+            }
+        }
     }
 
     actual fun toggleOneShotPreAlarm() {
-        _isPreAlarmEnabled.value = !_isPreAlarmEnabled.value
-        _preAlarmLabel.value = if (_isPreAlarmEnabled.value) "Předbuzení aktivní" else "Předbuzení vypnuto"
+        _isPreAlarmEnabled.value = false
+        _preAlarmLabel.value = "Předbuzení vypnuto"
     }
 }

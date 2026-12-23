@@ -1,5 +1,8 @@
 package cz.taximares.radiopm
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -8,6 +11,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
 
@@ -21,6 +25,12 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
         RadioController.onPickedAudiobookFolder(treeUri)
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Přehrávání funguje i bez souhlasu díky MediaSession, souhlas zpřístupní plnou notifikaci na Androidu 13+
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,9 +53,30 @@ class MainActivity : ComponentActivity() {
                 pickFolderLauncher.launch(null)
             }
         )
+        requestNotificationPermissionIfNeeded()
         setContent {
             App()
         }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                try {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    override fun onStop() {
+        RadioController.onAppBackgrounded()
+        super.onStop()
     }
 
     override fun onDestroy() {

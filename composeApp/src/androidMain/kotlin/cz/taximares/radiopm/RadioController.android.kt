@@ -62,14 +62,18 @@ actual object RadioController {
     private const val KEY_PRE_ALARM_ENABLED = "pre_alarm_enabled"
     private const val KEY_PRE_ALARM_TIME = "pre_alarm_target_ms"
     private const val KEY_AUDIOBOOKS_V1 = "saved_audiobooks_json_v1"
+    private const val KEY_AUDIOBOOK_HISTORY_V1 = "saved_audiobook_history_json_v1"
     private const val KEY_LAST_AUDIOBOOK_ID = "last_audiobook_id_v1"
     private const val KEY_LAST_PLAYBACK_MODE = "last_playback_mode_v1"
+    private const val MAX_HISTORY_ENTRIES = 3000
 
     private var appContext: Context? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pickFilesCallback: (() -> Unit)? = null
     private var pickFolderCallback: (() -> Unit)? = null
     private var lastAudiobookPersistRealtimeMs: Long = 0L
+
+    private val audiobookHistoryMap = LinkedHashMap<String, AudiobookHistoryEntry>()
 
     private val _isPlaying = MutableStateFlow(false)
     actual val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -102,6 +106,8 @@ actual object RadioController {
 
     private val _sleepTimerRemainingMinutes = MutableStateFlow(0)
     actual val sleepTimerRemainingMinutes: StateFlow<Int> = _sleepTimerRemainingMinutes.asStateFlow()
+
+    actual val isPreAlarmSupported: Boolean = true
 
     private val _isPreAlarmEnabled = MutableStateFlow(false)
     actual val isPreAlarmEnabled: StateFlow<Boolean> = _isPreAlarmEnabled.asStateFlow()
@@ -156,6 +162,61 @@ actual object RadioController {
         refreshOnlineStations()
     }
 
+    fun onAppBackgrounded() {
+        saveAudiobooksToPrefs()
+    }
+
+    private fun startServiceSafely(ctx: Context, intent: Intent, foreground: Boolean) {
+        try {
+            if (foreground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(intent)
+            } else {
+                ctx.startService(intent)
+            }
+        } catch (_: Exception) {
+            try {
+                if (!foreground) {
+                    ctx.stopService(Intent(ctx, RadioService::class.java))
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun recordHistoryItem(item: AudiobookItem) {
+        val sig = item.historySignature()
+        if (sig.isBlank()) return
+        val existing = audiobookHistoryMap[sig]
+        val shouldKeep = item.isPlayed || item.positionMs > 0L || item.lastPlayedAtMs > 0L || existing != null
+        if (!shouldKeep) return
+        val effectiveDur = if (item.durationMs > 0L) item.durationMs else (existing?.durationMs ?: 0L)
+        val effectiveTime = if (item.lastPlayedAtMs > 0L) item.lastPlayedAtMs else (existing?.lastPlayedAtMs ?: 0L)
+        audiobookHistoryMap[sig] = AudiobookHistoryEntry(
+            signature = sig,
+            positionMs = if (item.isPlayed) 0L else item.positionMs.coerceAtLeast(0L),
+            durationMs = effectiveDur,
+            isPlayed = item.isPlayed,
+            lastPlayedAtMs = effectiveTime
+        )
+        if (audiobookHistoryMap.size > MAX_HISTORY_ENTRIES) {
+            val sortedKeep = audiobookHistoryMap.values
+                .sortedByDescending { it.lastPlayedAtMs }
+                .take(MAX_HISTORY_ENTRIES)
+            audiobookHistoryMap.clear()
+            for (e in sortedKeep) audiobookHistoryMap[e.signature] = e
+        }
+    }
+
+    private fun applySavedHistoryToItem(item: AudiobookItem): AudiobookItem {
+        val hist = audiobookHistoryMap[item.historySignature()] ?: return item
+        return item.copy(
+            positionMs = if (hist.isPlayed) 0L else hist.positionMs,
+            durationMs = if (hist.durationMs > 0L) hist.durationMs else item.durationMs,
+            isPlayed = hist.isPlayed,
+            lastPlayedAtMs = hist.lastPlayedAtMs
+        )
+    }
+
     fun bindFilePickers(launchFiles: () -> Unit, launchFolder: () -> Unit) {
         pickFilesCallback = launchFiles
         pickFolderCallback = launchFolder
@@ -194,20 +255,23 @@ actual object RadioController {
 
     private fun mergeImportedAudiobooks(imported: List<AudiobookItem>) {
         if (imported.isEmpty()) return
-        val existingIds = _audiobooks.value.associateBy { it.id }
+        val existingById = _audiobooks.value.associateBy { it.id }
+        val existingBySig = _audiobooks.value.associateBy { it.historySignature() }
         val merged = _audiobooks.value.toMutableList()
-        for (item in imported) {
-            if (!existingIds.containsKey(item.id)) merged.add(item)
+        for (rawItem in imported) {
+            val sig = rawItem.historySignature()
+            if (existingById.containsKey(rawItem.id) || existingBySig.containsKey(sig)) continue
+            merged.add(applySavedHistoryToItem(rawItem))
         }
         _audiobooks.value = merged
         if (_currentAudiobook.value == null) {
-            val first = merged.firstOrNull()
-            _currentAudiobook.value = first
-            _audiobookPositionMs.value = first?.positionMs ?: 0L
-            _audiobookDurationMs.value = first?.durationMs ?: 0L
+            val best = findBestResumeAudiobook(merged, null)
+            _currentAudiobook.value = best
+            _audiobookPositionMs.value = best?.positionMs ?: 0L
+            _audiobookDurationMs.value = best?.durationMs ?: 0L
         }
         saveAudiobooksToPrefs()
-        groupAudiobooksIntoBooks(merged).forEach { requestAudiobookCover(it.representativeItem) }
+        groupAudiobooksIntoBooks(merged, _currentAudiobook.value?.id).forEach { requestAudiobookCover(it.representativeItem) }
     }
 
     actual fun requestAudiobookCover(item: AudiobookItem) {
@@ -239,20 +303,74 @@ actual object RadioController {
         pickFolderCallback?.invoke()
     }
 
+    private fun finalizeOutgoingChapterIfNearEnd(outgoingId: String?, nextId: String) {
+        if (outgoingId.isNullOrBlank() || outgoingId == nextId) return
+        val cur = _audiobooks.value.find { it.id == outgoingId } ?: return
+        val livePos = if (_currentAudiobook.value?.id == outgoingId) {
+            maxOf(_audiobookPositionMs.value, cur.positionMs)
+        } else {
+            cur.positionMs
+        }
+        val liveDur = if (_currentAudiobook.value?.id == outgoingId && _audiobookDurationMs.value > 0L) {
+            _audiobookDurationMs.value
+        } else {
+            cur.durationMs
+        }
+        if (!cur.isPlayed && isChapterEffectivelyFinished(livePos, liveDur)) {
+            val done = cur.copy(isPlayed = true, positionMs = 0L, durationMs = liveDur, lastPlayedAtMs = System.currentTimeMillis())
+            recordHistoryItem(done)
+            _audiobooks.value = _audiobooks.value.map { if (it.id == done.id) done else it }
+        }
+    }
+
     actual fun selectAndPlayAudiobook(item: AudiobookItem) {
         val ctx = appContext ?: return
-        val latest = _audiobooks.value.find { it.id == item.id } ?: item
-        val shouldRestartPlayed = latest.isPlayed && latest.positionMs <= 0L
-        val prepared = if (shouldRestartPlayed) {
-            latest.copy(isPlayed = false, positionMs = 0L)
-        } else {
-            latest
+        val now = System.currentTimeMillis()
+        if (_playbackMode.value == PlaybackMode.AUDIOBOOK) {
+            finalizeOutgoingChapterIfNearEnd(_currentAudiobook.value?.id, item.id)
         }
+
+        val currentList = _audiobooks.value
+        val latest = currentList.find { it.id == item.id } ?: applySavedHistoryToItem(item)
+        val sameBookChapters = orderedChaptersOfSameBook(latest.effectiveBookKey(), currentList)
+        val latestIdx = sameBookChapters.indexOfFirst { it.id == latest.id }
+        val allFollowingWerePlayed = latest.isPlayed && latestIdx >= 0 &&
+            sameBookChapters.drop(latestIdx).all { it.isPlayed }
+
+        val idsToResetForReplay: Set<String> = if (allFollowingWerePlayed && sameBookChapters.size > 1) {
+            sameBookChapters.drop(latestIdx).map { it.id }.toSet()
+        } else {
+            emptySet()
+        }
+
+        val shouldRestartThis = latest.isPlayed && latest.positionMs <= 0L
+        val prepared = latest.copy(
+            isPlayed = false,
+            positionMs = if (shouldRestartThis || idsToResetForReplay.contains(latest.id)) 0L else latest.positionMs,
+            lastPlayedAtMs = now
+        )
+        val smartStartPos = computeSmartResumePositionMs(prepared.positionMs, prepared.durationMs)
+
+        val updatedList = currentList.map { existing ->
+            when {
+                existing.id == prepared.id -> {
+                    recordHistoryItem(prepared)
+                    prepared
+                }
+                idsToResetForReplay.contains(existing.id) -> {
+                    val reset = existing.copy(isPlayed = false, positionMs = 0L)
+                    recordHistoryItem(reset)
+                    reset
+                }
+                else -> existing
+            }
+        }
+
         _playbackMode.value = PlaybackMode.AUDIOBOOK
         _currentAudiobook.value = prepared
         _audiobookPositionMs.value = prepared.positionMs
         _audiobookDurationMs.value = prepared.durationMs
-        _audiobooks.value = _audiobooks.value.map { if (it.id == prepared.id) prepared else it }
+        _audiobooks.value = updatedList
         _rdsText.value = ""
         requestAudiobookCover(prepared)
         saveAudiobooksToPrefs()
@@ -265,33 +383,124 @@ actual object RadioController {
             putExtra(RadioService.EXTRA_AUDIOBOOK_URI, prepared.sourceUri)
             putExtra(RadioService.EXTRA_AUDIOBOOK_ZIP_ENTRY, prepared.zipEntryPath)
             putExtra(RadioService.EXTRA_AUDIOBOOK_EXT, prepared.extension)
-            putExtra(RadioService.EXTRA_AUDIOBOOK_START_POS, prepared.positionMs)
+            putExtra(RadioService.EXTRA_AUDIOBOOK_START_POS, smartStartPos)
             putExtra(RadioService.EXTRA_AUDIOBOOK_COVER_KEY, prepared.effectiveCoverKey())
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ctx.startForegroundService(intent)
+        startServiceSafely(ctx, intent, foreground = true)
+    }
+
+    actual fun restartAudiobookGroup(groupKey: String) {
+        val chapters = orderedChaptersOfSameBook(groupKey, _audiobooks.value)
+        val first = chapters.firstOrNull() ?: return
+        val resetIds = chapters.map { it.id }.toSet()
+        val updated = _audiobooks.value.map { item ->
+            if (resetIds.contains(item.id)) {
+                val reset = item.copy(isPlayed = false, positionMs = 0L)
+                recordHistoryItem(reset)
+                reset
+            } else {
+                item
+            }
+        }
+        _audiobooks.value = updated
+        saveAudiobooksToPrefs()
+        val freshFirst = updated.find { it.id == first.id } ?: first.copy(isPlayed = false, positionMs = 0L)
+        selectAndPlayAudiobook(freshFirst)
+    }
+
+    actual fun markPreviousChaptersPlayed(upToItemId: String) {
+        val target = _audiobooks.value.find { it.id == upToItemId } ?: return
+        val chapters = orderedChaptersOfSameBook(target.effectiveBookKey(), _audiobooks.value)
+        val idx = chapters.indexOfFirst { it.id == upToItemId }
+        if (idx <= 0) return
+        val prevIds = chapters.subList(0, idx).map { it.id }.toSet()
+        val now = System.currentTimeMillis()
+        val updated = _audiobooks.value.map { item ->
+            if (prevIds.contains(item.id) && !item.isPlayed) {
+                val marked = item.copy(
+                    isPlayed = true,
+                    positionMs = 0L,
+                    lastPlayedAtMs = if (item.lastPlayedAtMs > 0L) item.lastPlayedAtMs else (now - 1000L)
+                )
+                recordHistoryItem(marked)
+                marked
+            } else {
+                item
+            }
+        }
+        _audiobooks.value = updated
+        _currentAudiobook.value = updated.find { it.id == _currentAudiobook.value?.id }
+        saveAudiobooksToPrefs()
+    }
+
+    actual fun switchToRadioMode(autoPlayIfWasPlaying: Boolean) {
+        val ctx = appContext
+        val wasPlaying = _isPlaying.value
+        _playbackMode.value = PlaybackMode.RADIO
+        if (wasPlaying && autoPlayIfWasPlaying) {
+            startStationService(_currentStation.value, fadeIn = false)
         } else {
-            ctx.startService(intent)
+            if (wasPlaying && ctx != null) {
+                startServiceSafely(
+                    ctx,
+                    Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_PAUSE_AUDIOBOOK },
+                    foreground = false
+                )
+            }
+            _statusMessage.value = "Připraveno k poslechu"
+        }
+        saveLastStation(_currentStation.value)
+    }
+
+    actual fun switchToAudiobookMode(autoPlayIfWasPlaying: Boolean) {
+        val ctx = appContext
+        val target = findBestResumeAudiobook(_audiobooks.value, _currentAudiobook.value) ?: return
+        val wasPlaying = _isPlaying.value
+        _playbackMode.value = PlaybackMode.AUDIOBOOK
+        _currentAudiobook.value = target
+        _audiobookPositionMs.value = target.positionMs
+        _audiobookDurationMs.value = target.durationMs
+        requestAudiobookCover(target)
+        if (wasPlaying && autoPlayIfWasPlaying) {
+            selectAndPlayAudiobook(target)
+        } else {
+            if (wasPlaying && ctx != null) {
+                startServiceSafely(
+                    ctx,
+                    Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_STOP },
+                    foreground = false
+                )
+            }
+            _statusMessage.value = if (target.positionMs > 0L) {
+                "Připraveno od ${formatAudioDuration(target.positionMs)}"
+            } else {
+                "Připraveno k poslechu"
+            }
+            saveAudiobooksToPrefs()
         }
     }
 
     actual fun seekAudiobookTo(positionMs: Long) {
         val ctx = appContext ?: return
         val target = positionMs.coerceAtLeast(0L)
+        val now = System.currentTimeMillis()
         _audiobookPositionMs.value = target
         val cur = _currentAudiobook.value
         if (cur != null) {
-            val updated = cur.copy(positionMs = target)
+            val updated = cur.copy(positionMs = target, isPlayed = false, lastPlayedAtMs = now)
+            recordHistoryItem(updated)
             _currentAudiobook.value = updated
             _audiobooks.value = _audiobooks.value.map { if (it.id == updated.id) updated else it }
             saveAudiobooksToPrefs()
         }
-        if (_playbackMode.value == PlaybackMode.AUDIOBOOK) {
-            ctx.startService(
+        if (_playbackMode.value == PlaybackMode.AUDIOBOOK && _isPlaying.value) {
+            startServiceSafely(
+                ctx,
                 Intent(ctx, RadioService::class.java).apply {
                     action = RadioService.ACTION_SEEK_AUDIOBOOK
                     putExtra(RadioService.EXTRA_SEEK_POSITION_MS, target)
-                }
+                },
+                foreground = false
             )
         }
     }
@@ -303,10 +512,17 @@ actual object RadioController {
     }
 
     actual fun toggleAudiobookPlayed(itemId: String) {
+        val now = System.currentTimeMillis()
         val updated = _audiobooks.value.map { item ->
             if (item.id == itemId) {
                 val nextPlayed = !item.isPlayed
-                item.copy(isPlayed = nextPlayed, positionMs = if (nextPlayed) 0L else item.positionMs)
+                val changed = item.copy(
+                    isPlayed = nextPlayed,
+                    positionMs = if (nextPlayed) 0L else item.positionMs,
+                    lastPlayedAtMs = now
+                )
+                recordHistoryItem(changed)
+                changed
             } else item
         }
         _audiobooks.value = updated
@@ -321,9 +537,16 @@ actual object RadioController {
         val groupItems = _audiobooks.value.filter { it.effectiveBookKey() == groupKey }
         if (groupItems.isEmpty()) return
         val markPlayed = !groupItems.all { it.isPlayed }
+        val now = System.currentTimeMillis()
         val updated = _audiobooks.value.map { item ->
             if (item.effectiveBookKey() == groupKey) {
-                item.copy(isPlayed = markPlayed, positionMs = if (markPlayed) 0L else item.positionMs)
+                val changed = item.copy(
+                    isPlayed = markPlayed,
+                    positionMs = if (markPlayed) 0L else item.positionMs,
+                    lastPlayedAtMs = if (markPlayed) now else item.lastPlayedAtMs
+                )
+                recordHistoryItem(changed)
+                changed
             } else item
         }
         _audiobooks.value = updated
@@ -338,12 +561,12 @@ actual object RadioController {
         val ctx = appContext
         val wasCurrent = _currentAudiobook.value?.id == itemId
         if (wasCurrent && _playbackMode.value == PlaybackMode.AUDIOBOOK && _isPlaying.value && ctx != null) {
-            ctx.startService(Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_STOP })
+            startServiceSafely(ctx, Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_STOP }, foreground = false)
         }
         val remaining = _audiobooks.value.filterNot { it.id == itemId }
         _audiobooks.value = remaining
         if (wasCurrent) {
-            val next = remaining.firstOrNull()
+            val next = findBestResumeAudiobook(remaining, null)
             _currentAudiobook.value = next
             _audiobookPositionMs.value = next?.positionMs ?: 0L
             _audiobookDurationMs.value = next?.durationMs ?: 0L
@@ -359,12 +582,12 @@ actual object RadioController {
         val ctx = appContext
         val wasCurrentInGroup = _currentAudiobook.value?.effectiveBookKey() == groupKey
         if (wasCurrentInGroup && _playbackMode.value == PlaybackMode.AUDIOBOOK && _isPlaying.value && ctx != null) {
-            ctx.startService(Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_STOP })
+            startServiceSafely(ctx, Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_STOP }, foreground = false)
         }
         val remaining = _audiobooks.value.filterNot { it.effectiveBookKey() == groupKey }
         _audiobooks.value = remaining
         if (wasCurrentInGroup) {
-            val next = remaining.firstOrNull()
+            val next = findBestResumeAudiobook(remaining, null)
             _currentAudiobook.value = next
             _audiobookPositionMs.value = next?.positionMs ?: 0L
             _audiobookDurationMs.value = next?.durationMs ?: 0L
@@ -379,12 +602,15 @@ actual object RadioController {
     actual fun removePlayedAudiobooks() {
         val ctx = appContext
         val curId = _currentAudiobook.value?.id
+        for (played in _audiobooks.value) {
+            if (played.isPlayed) recordHistoryItem(played)
+        }
         val remaining = _audiobooks.value.filterNot { item ->
             item.isPlayed && !(item.id == curId && _isPlaying.value && _playbackMode.value == PlaybackMode.AUDIOBOOK)
         }
         _audiobooks.value = remaining
         if (curId != null && remaining.none { it.id == curId }) {
-            val next = remaining.firstOrNull()
+            val next = findBestResumeAudiobook(remaining, null)
             _currentAudiobook.value = next
             _audiobookPositionMs.value = next?.positionMs ?: 0L
             _audiobookDurationMs.value = next?.durationMs ?: 0L
@@ -404,23 +630,28 @@ actual object RadioController {
     fun onAudiobookProgressFromService(itemId: String, positionMs: Long, durationMs: Long, forcePersist: Boolean) {
         if (itemId.isBlank()) return
         val safePos = positionMs.coerceAtLeast(0L)
+        val now = System.currentTimeMillis()
         if (_currentAudiobook.value?.id == itemId) {
             _audiobookPositionMs.value = safePos
             if (durationMs > 0L) _audiobookDurationMs.value = durationMs
         }
-        var changed = false
+        var changedItem: AudiobookItem? = null
         val updatedList = _audiobooks.value.map { item ->
             if (item.id == itemId) {
-                changed = true
                 val newDur = if (durationMs > 0L) durationMs else item.durationMs
-                val copy = item.copy(positionMs = safePos, durationMs = newDur)
+                val copy = item.copy(
+                    positionMs = safePos,
+                    durationMs = newDur,
+                    lastPlayedAtMs = now
+                )
+                changedItem = copy
                 if (_currentAudiobook.value?.id == itemId) _currentAudiobook.value = copy
                 copy
             } else item
         }
-        if (changed) {
+        if (changedItem != null) {
             _audiobooks.value = updatedList
-            val now = System.currentTimeMillis()
+            recordHistoryItem(changedItem!!)
             if (forcePersist || now - lastAudiobookPersistRealtimeMs >= 3000L) {
                 lastAudiobookPersistRealtimeMs = now
                 saveAudiobooksToPrefs()
@@ -430,17 +661,23 @@ actual object RadioController {
 
     fun onAudiobookFinishedFromService(itemId: String) {
         val ctx = appContext ?: return
+        val now = System.currentTimeMillis()
+        var finishedItem: AudiobookItem? = null
         val updatedList = _audiobooks.value.map { item ->
-            if (item.id == itemId) item.copy(positionMs = 0L, isPlayed = true) else item
+            if (item.id == itemId) {
+                val done = item.copy(positionMs = 0L, isPlayed = true, lastPlayedAtMs = now)
+                finishedItem = done
+                recordHistoryItem(done)
+                done
+            } else item
         }
         _audiobooks.value = updatedList
-        val finishedItem = updatedList.find { it.id == itemId }
         if (finishedItem != null) _currentAudiobook.value = finishedItem
         _audiobookPositionMs.value = 0L
         saveAudiobooksToPrefs()
 
         val nextUnplayed = if (finishedItem != null) {
-            val chapters = orderedChaptersOfSameBook(finishedItem.effectiveBookKey(), updatedList)
+            val chapters = orderedChaptersOfSameBook(finishedItem!!.effectiveBookKey(), updatedList)
             val idx = chapters.indexOfFirst { it.id == itemId }
             if (idx >= 0 && idx + 1 < chapters.size) {
                 chapters.subList(idx + 1, chapters.size).firstOrNull { !it.isPlayed }
@@ -450,7 +687,7 @@ actual object RadioController {
         if (nextUnplayed != null) {
             selectAndPlayAudiobook(nextUnplayed)
         } else {
-            ctx.startService(Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_STOP })
+            startServiceSafely(ctx, Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_STOP }, foreground = false)
             _isPlaying.value = false
             _statusMessage.value = "Audiokniha dohrána"
         }
@@ -461,6 +698,7 @@ actual object RadioController {
         try {
             val arr = JSONArray()
             for (b in _audiobooks.value) {
+                recordHistoryItem(b)
                 val obj = JSONObject()
                 obj.put("id", b.id)
                 obj.put("title", b.title)
@@ -472,11 +710,23 @@ actual object RadioController {
                 obj.put("durationMs", b.durationMs)
                 obj.put("isPlayed", b.isPlayed)
                 obj.put("coverKey", b.coverKey)
+                obj.put("lastPlayedAtMs", b.lastPlayedAtMs)
                 arr.put(obj)
+            }
+            val histArr = JSONArray()
+            for (h in audiobookHistoryMap.values) {
+                val hObj = JSONObject()
+                hObj.put("sig", h.signature)
+                hObj.put("pos", h.positionMs)
+                hObj.put("dur", h.durationMs)
+                hObj.put("played", h.isPlayed)
+                hObj.put("ts", h.lastPlayedAtMs)
+                histArr.put(hObj)
             }
             ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_AUDIOBOOKS_V1, arr.toString())
+                .putString(KEY_AUDIOBOOK_HISTORY_V1, histArr.toString())
                 .putString(KEY_LAST_AUDIOBOOK_ID, _currentAudiobook.value?.id.orEmpty())
                 .putString(KEY_LAST_PLAYBACK_MODE, _playbackMode.value.name)
                 .apply()
@@ -488,6 +738,25 @@ actual object RadioController {
         val ctx = appContext ?: return
         try {
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            audiobookHistoryMap.clear()
+            val rawHist = prefs.getString(KEY_AUDIOBOOK_HISTORY_V1, null)
+            if (!rawHist.isNullOrBlank()) {
+                val hArr = JSONArray(rawHist)
+                for (i in 0 until hArr.length()) {
+                    val ho = hArr.optJSONObject(i) ?: continue
+                    val sig = ho.optString("sig", "")
+                    if (sig.isNotEmpty()) {
+                        audiobookHistoryMap[sig] = AudiobookHistoryEntry(
+                            signature = sig,
+                            positionMs = ho.optLong("pos", 0L),
+                            durationMs = ho.optLong("dur", 0L),
+                            isPlayed = ho.optBoolean("played", false),
+                            lastPlayedAtMs = ho.optLong("ts", 0L)
+                        )
+                    }
+                }
+            }
+
             val raw = prefs.getString(KEY_AUDIOBOOKS_V1, null)
             if (!raw.isNullOrBlank()) {
                 val arr = JSONArray(raw)
@@ -498,25 +767,32 @@ actual object RadioController {
                     val title = o.optString("title", "")
                     val uri = o.optString("sourceUri", "")
                     if (id.isNotEmpty() && title.isNotEmpty() && uri.isNotEmpty()) {
-                        loaded.add(
-                            AudiobookItem(
-                                id = id,
-                                title = title,
-                                groupTitle = o.optString("groupTitle", ""),
-                                sourceUri = uri,
-                                zipEntryPath = o.optString("zipEntryPath", ""),
-                                extension = o.optString("extension", "mp3"),
-                                positionMs = o.optLong("positionMs", 0L),
-                                durationMs = o.optLong("durationMs", 0L),
-                                isPlayed = o.optBoolean("isPlayed", false),
-                                coverKey = o.optString("coverKey", "")
-                            )
+                        val baseItem = AudiobookItem(
+                            id = id,
+                            title = title,
+                            groupTitle = o.optString("groupTitle", ""),
+                            sourceUri = uri,
+                            zipEntryPath = o.optString("zipEntryPath", ""),
+                            extension = o.optString("extension", "mp3"),
+                            positionMs = o.optLong("positionMs", 0L),
+                            durationMs = o.optLong("durationMs", 0L),
+                            isPlayed = o.optBoolean("isPlayed", false),
+                            coverKey = o.optString("coverKey", ""),
+                            lastPlayedAtMs = o.optLong("lastPlayedAtMs", 0L)
                         )
+                        val restored = if (baseItem.lastPlayedAtMs == 0L && !baseItem.isPlayed && baseItem.positionMs == 0L) {
+                            applySavedHistoryToItem(baseItem)
+                        } else {
+                            recordHistoryItem(baseItem)
+                            baseItem
+                        }
+                        loaded.add(restored)
                     }
                 }
                 _audiobooks.value = loaded
                 val lastId = prefs.getString(KEY_LAST_AUDIOBOOK_ID, null)
-                val cur = loaded.find { it.id == lastId } ?: loaded.firstOrNull()
+                val savedCur = loaded.find { it.id == lastId }
+                val cur = findBestResumeAudiobook(loaded, savedCur)
                 _currentAudiobook.value = cur
                 if (cur != null) {
                     _audiobookPositionMs.value = cur.positionMs
@@ -527,6 +803,10 @@ actual object RadioController {
             val savedMode = prefs.getString(KEY_LAST_PLAYBACK_MODE, PlaybackMode.RADIO.name)
             if (savedMode == PlaybackMode.AUDIOBOOK.name && _currentAudiobook.value != null) {
                 _playbackMode.value = PlaybackMode.AUDIOBOOK
+                val cur = _currentAudiobook.value
+                if (cur != null && cur.positionMs > 0L) {
+                    _statusMessage.value = "Připraveno od ${formatAudioDuration(cur.positionMs)}"
+                }
             }
         } catch (_: Exception) {
         }
@@ -603,15 +883,23 @@ actual object RadioController {
         val ctx = appContext ?: return
         if (_playbackMode.value == PlaybackMode.AUDIOBOOK) {
             if (_isPlaying.value) {
-                ctx.startService(Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_PAUSE_AUDIOBOOK })
+                startServiceSafely(
+                    ctx,
+                    Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_PAUSE_AUDIOBOOK },
+                    foreground = false
+                )
             } else {
-                val cur = _currentAudiobook.value ?: _audiobooks.value.firstOrNull()
+                val cur = findBestResumeAudiobook(_audiobooks.value, _currentAudiobook.value)
                 if (cur != null) selectAndPlayAudiobook(cur)
             }
             return
         }
         if (_isPlaying.value) {
-            ctx.startService(Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_STOP })
+            startServiceSafely(
+                ctx,
+                Intent(ctx, RadioService::class.java).apply { action = RadioService.ACTION_STOP },
+                foreground = false
+            )
         } else {
             val st = _currentStation.value
             saveLastStation(st)
@@ -626,6 +914,7 @@ actual object RadioController {
             if (chapters.isEmpty()) return
             val idx = chapters.indexOfFirst { it.id == cur.id }
             val next = if (idx in chapters.indices) chapters[(idx + 1) % chapters.size] else chapters.first()
+            finalizeOutgoingChapterIfNearEnd(cur.id, next.id)
             selectAndPlayAudiobook(next)
             return
         }
@@ -686,7 +975,7 @@ actual object RadioController {
             putExtra(RadioService.EXTRA_STREAM_URL, station.streamUrl)
             putExtra(RadioService.EXTRA_BACKUP_URL, station.backupUrl)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(playIntent) else ctx.startService(playIntent)
+        startServiceSafely(ctx, playIntent, foreground = true)
     }
 
     actual fun saveCurrentToPreset(index: Int) {
@@ -699,6 +988,18 @@ actual object RadioController {
         updated[index] = station
         _presets.value = updated
         savePresetsToPrefs()
+    }
+
+    private fun putIconInBoundedCache(url: String, bytes: ByteArray) {
+        val cur = _stationIcons.value
+        val next = LinkedHashMap<String, ByteArray>(cur.size + 1)
+        next.putAll(cur)
+        next[url] = bytes
+        while (next.size > MAX_STATION_ICON_CACHE_ENTRIES) {
+            val eldestKey = next.keys.firstOrNull() ?: break
+            next.remove(eldestKey)
+        }
+        _stationIcons.value = next
     }
 
     actual fun requestStationIcon(url: String) {
@@ -725,7 +1026,7 @@ actual object RadioController {
                     }
                     val bytes = out.toByteArray()
                     if (bytes.isNotEmpty()) {
-                        mainHandler.post { _stationIcons.value = _stationIcons.value + (cleanUrl to bytes) }
+                        mainHandler.post { putIconInBoundedCache(cleanUrl, bytes) }
                     }
                 }
             } catch (_: Exception) {
@@ -1094,7 +1395,20 @@ actual object RadioController {
         }
         val alarmTimeMs = nextAlarmClock.triggerTime
         val preAlarmTriggerMs = (alarmTimeMs - 30 * 60 * 1000L).coerceAtLeast(System.currentTimeMillis() + 5000L)
-        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, preAlarmTriggerMs, buildPreAlarmPendingIntent(ctx))
+        val pi = buildPreAlarmPendingIntent(ctx)
+        try {
+            val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.canScheduleExactAlarms() else true
+            if (canExact) {
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, preAlarmTriggerMs, pi)
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, preAlarmTriggerMs, pi)
+            }
+        } catch (_: Exception) {
+            try {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, preAlarmTriggerMs, pi)
+            } catch (_: Exception) {
+            }
+        }
         val sdf = SimpleDateFormat("HH:mm", Locale.getDefault())
         _isPreAlarmEnabled.value = true
         _preAlarmLabel.value = "Rádio v ${sdf.format(Date(preAlarmTriggerMs))} (budík ${sdf.format(Date(alarmTimeMs))})"
@@ -1105,7 +1419,10 @@ actual object RadioController {
     }
 
     private fun cancelPreAlarm(ctx: Context, am: AlarmManager) {
-        am.cancel(buildPreAlarmPendingIntent(ctx))
+        try {
+            am.cancel(buildPreAlarmPendingIntent(ctx))
+        } catch (_: Exception) {
+        }
         _isPreAlarmEnabled.value = false
         _preAlarmLabel.value = "Předbuzení vypnuto"
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
